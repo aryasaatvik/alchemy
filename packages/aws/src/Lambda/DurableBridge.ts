@@ -36,6 +36,7 @@ import * as Scope from "effect/Scope";
 import {
   DurableExecutionContext,
   DurableStep,
+  DurableStepAttempt,
   type DurableCallbackOptions,
   type DurableOperations,
   type DurableRetryPolicy,
@@ -137,7 +138,14 @@ interface NativeRetryDecision {
 
 interface NativeStepConfig {
   retryStrategy?: (error: Error, attemptCount: number) => NativeRetryDecision;
-  semantics?: string;
+  semantics?: "AT_MOST_ONCE_PER_RETRY" | "AT_LEAST_ONCE_PER_RETRY";
+}
+
+interface NativeDeserializer {
+  deserialize(
+    data: string | undefined,
+    context: { entityId: string; durableExecutionArn: string },
+  ): Promise<unknown>;
 }
 
 interface NativeDurableContext {
@@ -145,9 +153,10 @@ interface NativeDurableContext {
   executionContext: { readonly durableExecutionArn: string };
   step<T>(
     name: string,
-    fn: (stepContext: unknown) => Promise<T>,
+    fn: (stepContext: { attempt: number }) => Promise<T>,
     config?: NativeStepConfig,
   ): Promise<T>;
+  invoke<T>(name: string, functionName: string, input: unknown): Promise<T>;
   wait(name: string, duration: { seconds: number }): Promise<void>;
   waitForCallback<T>(
     name: string,
@@ -155,6 +164,7 @@ interface NativeDurableContext {
     config?: {
       timeout?: { seconds: number };
       heartbeatTimeout?: { seconds: number };
+      serdes?: NativeDeserializer;
     },
   ): Promise<T>;
   /**
@@ -166,6 +176,7 @@ interface NativeDurableContext {
 }
 
 interface NativeDurableSdk {
+  defaultSerdes: NativeDeserializer;
   withDurableExecution: (
     handler: (event: any, context: NativeDurableContext) => Promise<any>,
   ) => (event: any, context: lambda.Context) => Promise<any>;
@@ -221,7 +232,14 @@ const toNativeRetryStrategy = (
 const toNativeStepConfig = (options: DurableStepOptions<any>): NativeStepConfig | undefined => {
   if (!options.retry && !options.semantics) return undefined;
   return {
-    ...(options.retry ? { retryStrategy: toNativeRetryStrategy(options.retry) } : {}),
+    ...(options.retry
+      ? {
+          retryStrategy: (error: Error, attempt: number) =>
+            options.retryWhen && !options.retryWhen(error)
+              ? { shouldRetry: false }
+              : toNativeRetryStrategy(options.retry!)(error, attempt),
+        }
+      : {}),
     ...(options.semantics
       ? {
           semantics:
@@ -233,12 +251,18 @@ const toNativeStepConfig = (options: DurableStepOptions<any>): NativeStepConfig 
   };
 };
 
-const wrapDurableContext = (dctx: NativeDurableContext): DurableStep["Service"] => {
+/** @internal Adapt the SDK's context to Effect operations. */
+export const wrapDurableContext = (
+  dctx: NativeDurableContext,
+  json: NativeDeserializer,
+): DurableStep["Service"] => {
   let byName: DurableOperations | undefined;
   return {
-    ...durableOperations(dctx),
+    ...durableOperations(dctx, json),
     byName: Effect.suspend(() =>
-      byName ? Effect.succeed(byName) : Effect.map(keyedByName(dctx), (ops) => (byName = ops)),
+      byName
+        ? Effect.succeed(byName)
+        : Effect.map(keyedByName(dctx, json), (ops) => (byName = ops)),
     ),
   };
 };
@@ -251,7 +275,10 @@ const wrapDurableContext = (dctx: NativeDurableContext): DurableStep["Service"] 
  * makes the order irrelevant. The SDK mints an operation's ID synchronously
  * when it's called, so the name set just before the call is the one it reads.
  */
-const keyedByName = (dctx: NativeDurableContext): Effect.Effect<DurableOperations> =>
+const keyedByName = (
+  dctx: NativeDurableContext,
+  json: NativeDeserializer,
+): Effect.Effect<DurableOperations> =>
   Effect.suspend(() => {
     const { createStepId, peekStepId } = dctx;
     if (typeof createStepId !== "function" || typeof peekStepId !== "function") {
@@ -273,7 +300,7 @@ const keyedByName = (dctx: NativeDurableContext): Effect.Effect<DurableOperation
       return next ?? peekStepId.call(this);
     };
     const started = new Set<string>();
-    const operations = durableOperations(dctx, (name, call) => {
+    const operations = durableOperations(dctx, json, (name, call) => {
       // JSON keeps an ID from colliding with a child's `<parent>-<n>` ID.
       next = `name:${JSON.stringify(name)}`;
       try {
@@ -296,6 +323,8 @@ const keyedByName = (dctx: NativeDurableContext): Effect.Effect<DurableOperation
       });
     return Effect.succeed<DurableOperations>({
       step: (options) => named(options.name, operations.step(options)),
+      invoke: (name, functionName, input) =>
+        named(name, operations.invoke(name, functionName, input)),
       wait: (name, duration) => named(name, operations.wait(name, duration)),
       waitForCallback: (options) => named(options.name, operations.waitForCallback(options)),
     });
@@ -304,14 +333,25 @@ const keyedByName = (dctx: NativeDurableContext): Effect.Effect<DurableOperation
 /** Calls the SDK. `call` wraps each call, which mints the operation's ID as it starts. */
 const durableOperations = (
   dctx: NativeDurableContext,
+  json: NativeDeserializer,
   call: <A>(name: string, start: () => Promise<A>) => Promise<A> = (_name, start) => start(),
 ): DurableOperations => ({
+  invoke: <T>(name: string, functionName: string, input: unknown) =>
+    Effect.tryPromise(() => call(name, () => dctx.invoke<T>(name, functionName, input))).pipe(
+      Effect.orDie,
+    ),
   step: <T>(options: DurableStepOptions<T>) =>
     Effect.tryPromise(() =>
       call(options.name, () =>
         dctx.step<T>(
           options.name,
-          () => Effect.runPromise(options.effect),
+          async (stepContext) => {
+            const exit = await Effect.runPromiseExit(
+              options.effect.pipe(Effect.provideService(DurableStepAttempt, stepContext.attempt)),
+            );
+            if (Exit.isFailure(exit)) throw Cause.squash(exit.cause);
+            return exit.value;
+          },
           toNativeStepConfig(options),
         ),
       ),
@@ -327,6 +367,13 @@ const durableOperations = (
           options.name,
           (callbackId) => Effect.runPromise(options.submitter(callbackId)),
           {
+            // sendCallbackSuccess writes JSON, while the SDK's callback default
+            // is raw text. Let the SDK decode once, including child-context
+            // replay, and keep an absent/empty wire result as undefined.
+            serdes: {
+              deserialize: (data, context) =>
+                json.deserialize(data === "" ? undefined : data, context),
+            },
             ...(options.timeout !== undefined
               ? { timeout: { seconds: toSeconds(options.timeout)! } }
               : {}),
@@ -362,7 +409,7 @@ type WrappedDurableHandler = (event: any, context: lambda.Context) => Promise<an
 export const makeDurableListener = (options: {
   name: string;
   run: (input: unknown) => Effect.Effect<unknown>;
-}): Effect.Effect<FunctionListener> =>
+}): Effect.Effect<FunctionListener<any, HandlerContext>> =>
   // `Effect.sync`, NOT `Effect.gen` yielding `loadDurableSdk`: the listener is
   // CONSTRUCTED when the host resolves `runtimeContext.exports`, which happens
   // at PLAN/DEPLOY time (`Platform.ts` does `yield* runtimeContext.exports`).
@@ -391,7 +438,7 @@ export const makeDurableListener = (options: {
                   options.run(params).pipe(
                     Effect.provide(
                       Layer.mergeAll(
-                        Layer.succeed(DurableStep, wrapDurableContext(dctx)),
+                        Layer.succeed(DurableStep, wrapDurableContext(dctx, sdk.defaultSerdes)),
                         Layer.succeed(DurableExecutionContext, {
                           executionArn: dctx.executionContext.durableExecutionArn,
                         }),
@@ -420,12 +467,7 @@ export const makeDurableListener = (options: {
           ),
     );
 
-    // `HandlerContext` is a runtime-only requirement satisfied unconditionally
-    // by the Lambda dispatcher, which provides it (and `Scope`) to every
-    // listener's returned effect. Cast the listener down to the `Req = never`
-    // `FunctionListener` so the requirement never leaks into the host's init
-    // effect — the exact contract `serve`/`makeFunctionHttpHandler` rely on.
-    return ((event: any) => {
+    return (event: any) => {
       if (!isDurableExecutionEvent(event)) return;
       const payload = readDurableInputPayload(event);
       const envelope = asDurableEnvelope(payload);
@@ -447,6 +489,6 @@ export const makeDurableListener = (options: {
         // Lambda interprets. A rejection here is a protocol-level failure —
         // let it surface as an invocation error.
         return yield* Effect.promise(() => run(event, context));
-      }).pipe(withInvocationDeadline({ interrupt: false }));
-    }) as unknown as FunctionListener;
+      }).pipe(withInvocationDeadline({ interrupt: false }), Effect.orDie);
+    };
   });
