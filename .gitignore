@@ -113,3 +113,6 @@ build:*
 .pkg
 # The Domain prover's conformance tests write each table as an aggregate while they run.
 packages/domain/test/conformance/*.generated.aggregate.ts
+
+# Local integration archives and their build cache.
+/artifacts/
