@@ -419,6 +419,7 @@ const makeBun = (fs: FileSystem.FileSystem) =>
 const makeNode = (fs: FileSystem.FileSystem) =>
   make(fs, (command, args, config, configuredAddresses, env) => {
     const stderrTail = makeTail();
+    let startupStderr: Array<Buffer> | undefined = [];
     return Effect.try({
       try: () =>
         NodeChildProcess.spawn(command, args, {
@@ -433,7 +434,19 @@ const makeNode = (fs: FileSystem.FileSystem) =>
           cause: error,
         }),
     }).pipe(
-      Effect.tap((child) =>
+      Effect.map((child) => {
+        child.stderr.on("data", (chunk: Buffer) => {
+          startupStderr?.push(chunk);
+          stderrTail.push(chunk.toString());
+        });
+        // "close" follows process exit and the last stdio data. Register
+        // before sending the config so a fast failure is still observed.
+        const closed = new Promise<{ exitCode: number | null; signal: NodeJS.Signals | null }>(
+          (resolve) => child.once("close", (exitCode, signal) => resolve({ exitCode, signal })),
+        );
+        return { child, closed };
+      }),
+      Effect.tap(({ child }) =>
         Effect.callback<void, SystemError>((resume) => {
           const onSpawn = () => {
             child.off("error", onError);
@@ -457,14 +470,7 @@ const makeNode = (fs: FileSystem.FileSystem) =>
           });
         }),
       ),
-      Effect.tap((child) =>
-        Effect.sync(() => {
-          child.stderr.on("data", (chunk: Buffer) => {
-            stderrTail.push(chunk.toString());
-          });
-        }),
-      ),
-      Effect.map((child) => ({
+      Effect.map(({ child, closed }) => ({
         // Set once the `spawn` event fired, which the tap above waited for.
         pid: child.pid!,
         configure: () =>
@@ -523,30 +529,18 @@ const makeNode = (fs: FileSystem.FileSystem) =>
             return Effect.sync(onEnd);
           }),
         error: () =>
-          Effect.callback((resume) => {
-            let stderr = "";
-            const onData = (data: Buffer) => {
-              stderr += data.toString();
-            };
-            const onError = () => {
-              resume(
+          Effect.promise(() => closed).pipe(
+            Effect.flatMap(({ exitCode, signal }) =>
+              Effect.fail(
                 classifyWorkerdError(
-                  stderr || "Node child process stderr is empty.",
-                  child.exitCode,
-                  child.signalCode,
+                  startupStderr && Buffer.concat(startupStderr).toString(),
+                  exitCode,
+                  signal,
                   configuredAddresses,
                 ),
-              );
-            };
-            child.stderr.on("data", onData);
-            child.stderr.on("end", onError);
-            child.stderr.on("error", onError);
-            return Effect.sync(() => {
-              child.stderr?.off("data", onData);
-              child.stderr?.off("end", onError);
-              child.stderr?.off("error", onError);
-            });
-          }),
+              ),
+            ),
+          ),
         pipe: (sink) => {
           const stdoutDecoder = new TextDecoder();
           const stderrDecoder = new TextDecoder();
@@ -560,6 +554,7 @@ const makeNode = (fs: FileSystem.FileSystem) =>
           };
           return Effect.acquireRelease(
             Effect.sync(() => {
+              startupStderr = undefined;
               child.stdout.on("data", onStdout);
               child.stderr.on("data", onStderr);
             }),
@@ -571,35 +566,11 @@ const makeNode = (fs: FileSystem.FileSystem) =>
           );
         },
         exited: () =>
-          Effect.callback<WorkerdExit>((resume) => {
-            // `close` fires once; a process that already closed won't fire it again.
-            if (child.exitCode !== null || child.signalCode !== null) {
-              resume(
-                Effect.succeed({
-                  pid: child.pid!,
-                  exitCode: child.exitCode,
-                  signal: child.signalCode,
-                  stderr: stderrTail.read(),
-                }),
-              );
-              return;
-            }
-            const onClose = (exitCode: number | null, signal: NodeJS.Signals | null) => {
-              resume(
-                Effect.succeed({
-                  // Set once the `spawn` event fired, which `serve` waited for.
-                  pid: child.pid!,
-                  exitCode,
-                  signal,
-                  stderr: stderrTail.read(),
-                }),
-              );
-            };
-            child.once("close", onClose);
-            return Effect.sync(() => {
-              child.off("close", onClose);
-            });
-          }),
+          Effect.promise(async () => ({
+            ...(await closed),
+            pid: child.pid!,
+            stderr: stderrTail.read(),
+          })),
         kill: () => child.kill("SIGKILL"),
       })),
     );
@@ -634,12 +605,37 @@ const classifyWorkerdError = (
   signal: NodeJS.Signals | number | null,
   configuredAddresses: Array<string>,
 ): ConfigError | SystemError => {
-  const text = (stderr ?? "").trim();
+  const text = stderr ?? "";
   const detail = { stderr: text, exitCode, signal };
   const lines = text
     .split("\n")
     .map((line) => line.trim())
-    .filter((line) => line.length > 0);
+    .filter(
+      (line) =>
+        line.length > 0 && !/\bbecame the default\b.*\bdoes not need to be specified\b/i.test(line),
+    );
+
+  // Pattern: address-in-use. The C++ server over kj sockets names the
+  // address; the Rust server names the socket; the C++ server over tokio
+  // sockets names neither.
+  const inUse = parseAddressInUse(lines.join("\n"));
+  if (inUse) {
+    const { address, socket } = inUse;
+    const fatalLine = lines.find((line) => parseAddressInUse(line));
+    return ConfigError.make({
+      subtag: ADDRESS_IN_USE_SUBTAG,
+      message:
+        (address
+          ? `The Workers runtime could not bind to ${address} (already in use).`
+          : `The Workers runtime could not bind${socket ? ` socket "${socket}"` : ""} (address already in use).${
+              configuredAddresses.length > 0
+                ? ` Configured listeners: ${configuredAddresses.join(", ")}.`
+                : ""
+            }`) + (fatalLine ? `\n${fatalLine}` : ""),
+      hint: "Pick a different port or stop the process using it.",
+      detail: { ...detail, address, socket, configuredAddresses },
+    });
+  }
 
   // Pattern: `service <name>: <message>` is workerd's way of reporting a
   // problem with one of the user's services (script load failure, missing
@@ -653,26 +649,6 @@ const classifyWorkerdError = (
       message: message ?? serviceLine,
       hint: service ? `Check the configuration for service "${service}".` : undefined,
       detail: { ...detail, service },
-    });
-  }
-
-  // Pattern: address-in-use. The C++ server over kj sockets names the
-  // address; the Rust server names the socket; the C++ server over tokio
-  // sockets names neither.
-  const inUse = parseAddressInUse(text);
-  if (inUse) {
-    const { address, socket } = inUse;
-    return ConfigError.make({
-      subtag: ADDRESS_IN_USE_SUBTAG,
-      message: address
-        ? `The Workers runtime could not bind to ${address} (already in use).`
-        : `The Workers runtime could not bind${socket ? ` socket "${socket}"` : ""} (address already in use).${
-            configuredAddresses.length > 0
-              ? ` Configured listeners: ${configuredAddresses.join(", ")}.`
-              : ""
-          }`,
-      hint: "Pick a different port or stop the process using it.",
-      detail: { ...detail, address, socket, configuredAddresses },
     });
   }
 
