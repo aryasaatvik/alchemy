@@ -24,6 +24,7 @@ import * as Logger from "effect/Logger";
 import {
   getWorkerExport,
   handleRpcExit,
+  type Pin,
   type SharedBuildOptions,
   type WorkerBuild,
   type WorkerRuntimeContextLike,
@@ -74,6 +75,8 @@ export interface WorkerdWorkerBridgeOptions<Runtime extends WorkerRuntimeContext
   readonly buildOptions: SharedBuildOptions;
   /** The workerd handler methods the bridge installs (`fetch`, `queue`, …). */
   readonly handlers: readonly string[];
+  /** Share this lazy export build with a native invocation bridge. */
+  readonly onBuild?: (build: (pin: Pin) => Promise<WorkerBuild<any, Runtime>>) => void;
   /** Optional fetch handler for entrypoints whose Effect shape omits fetch. */
   readonly fetchFallback?: (
     request: Request,
@@ -106,6 +109,7 @@ export const makeWorkerBridge = <Runtime extends WorkerRuntimeContextLike>(
     },
     options.buildOptions,
   );
+  options.onBuild?.(build);
 
   class WorkerBridge extends Base {
     constructor(

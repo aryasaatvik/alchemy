@@ -32,6 +32,7 @@ export * from "./RpcDurableObject.ts";
 export * as RpcWebSocketClient from "./RpcWebSocketClient.ts";
 export * from "./RpcWorker.ts";
 export * from "./RuntimeBindings.ts";
+export { runEffect, type NativeEffectHost } from "./runEffect.ts";
 export * from "./ScheduledEvents.ts";
 export * from "./SecretKey.ts";
 export * from "./SecretKeyBinding.ts";

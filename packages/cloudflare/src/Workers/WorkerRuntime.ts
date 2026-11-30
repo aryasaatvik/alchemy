@@ -197,7 +197,7 @@ export { EventLifetime, makeEventLifetime, runInBackground } from "alchemy/Worke
 
 export const fromExecutionContext = (
   ctx: cf.ExecutionContext,
-  env?: Record<string, unknown>,
+  env?: object,
 ): WorkerExecutionContextService => ({
   raw: ctx,
   access: Effect.sync(() => resolveAccessContext(ctx, env)),
