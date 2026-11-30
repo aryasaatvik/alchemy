@@ -273,6 +273,74 @@ type ViteEffectProps = InputProps<ViteProps & { main: string }>;
  * });
  * ```
  *
+ * ### Effect Implementation
+ * Pass an Effect as the third argument to use Worker bindings, queue
+ * consumers, cron handlers, Durable Objects and Workflows in your Vite app.
+ * Supply `main: import.meta.url` in the module that default-exports the Worker
+ * declaration, or pass its path relative to the Alchemy working directory.
+ * Alchemy imports that module during planning, so keep framework server
+ * imports, including Vite virtual modules, out of it.
+ *
+ * Vite supplies the framework server entry from its configured Worker
+ * environment. Set `serverEntry` relative to `rootDir` to override it with
+ * a custom module that exports a `fetch` handler. The generated entry
+ * imports that module and makes it available through `Website.Framework`.
+ * The Effect implementation's `fetch` handles each request that reaches
+ * the Worker. When it is omitted, the framework handles the request.
+ * Without a framework handler, the fallback serves `env.ASSETS` or a 404.
+ * If the Effect module lives outside `rootDir`, add it to `memo.include` so
+ * edits invalidate the build.
+ *
+ * **Example:** TanStack Start with a queue consumer and native workflow
+ * ```typescript
+ * import * as Cloudflare from "@alchemy.run/cloudflare";
+ * import * as Workflows from "alchemy/Workflows";
+ * import * as Effect from "effect/Effect";
+ * import * as Response from "effect/http/HttpServerResponse";
+ * import * as Layer from "effect/Layer";
+ * import * as Schema from "effect/Schema";
+ * import * as Stream from "effect/Stream";
+ * import { Workflow } from "effect/workflow";
+ *
+ * const Jobs = Cloudflare.Queues.Queue("Jobs");
+ * const Greet = Workflow.make("Greet", {
+ *   payload: { name: Schema.String },
+ *   success: Schema.String,
+ *   idempotencyKey: ({ name }) => name,
+ * });
+ * const GreetLive = Workflows.layer(Greet, ({ name }) =>
+ *   Effect.succeed(`Hello, ${name}!`),
+ * );
+ *
+ * export default class App extends Cloudflare.Website.Vite<App>()(
+ *   "App",
+ *   { rootDir: "apps/web", main: import.meta.url },
+ *   Effect.gen(function* () {
+ *     const jobs = yield* Jobs;
+ *     yield* Cloudflare.Queues.consumeQueueMessages<string>(jobs, {}, (messages) =>
+ *       Stream.runForEach(messages, ({ body }) => Effect.logInfo(body)),
+ *     );
+ *     const greet = yield* Workflows.RunWorkflow(Greet);
+ *     const framework = yield* Cloudflare.Website.Framework;
+ *     return {
+ *       fetch: Effect.gen(function* () {
+ *         const request = yield* Cloudflare.Request;
+ *         if (request.method === "POST" && new URL(request.url).pathname === "/greet") {
+ *           const run = yield* greet.start({ name: "Sam" });
+ *           return Response.text(run.executionId, { status: 202 });
+ *         }
+ *         return Response.fromWeb(yield* framework.fetch(request));
+ *       }),
+ *     };
+ *   }).pipe(
+ *     Effect.provide(Layer.mergeAll(
+ *       Cloudflare.Queues.EventSourceLive,
+ *       GreetLive.pipe(Layer.provideMerge(Cloudflare.Workflows.NativeEngine)),
+ *     )),
+ *   ),
+ * ) {}
+ * ```
+ *
  * ### Class Form
  * Calling `Vite` with no arguments returns a constructor you can
  * `extend` to declare the Worker as a named class. The class is both
