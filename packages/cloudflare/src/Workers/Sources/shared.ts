@@ -45,11 +45,16 @@ export const mainToPath = (main: string) =>
 export const resolveMainPath = (main: string) =>
   mainToPath(main).pipe(Effect.map((p) => path.resolve(p)));
 
+/** Keep absolute module specifiers portable across checkout locations. */
+export const entryWrapperForHash = (entryWrapper: string | undefined, cwd: string) =>
+  entryWrapper !== undefined && path.isAbsolute(entryWrapper)
+    ? { relativeToRoot: path.relative(cwd, entryWrapper) }
+    : entryWrapper;
+
 /**
- * A {@link SourceProvider} that only produces a server bundle: no static
- * assets, and `bundle` as its single hash slot. Every built-in source
- * except vite has this shape — they differ only in how they produce the
- * bundle and how they watch it for local dev.
+ * A {@link SourceProvider} that produces a server bundle and optionally
+ * tracks build inputs that can change independently of the bundle bytes.
+ * Built-in sources other than Vite use this shape.
  *
  * `build` is used for both `build()` and `hash()`; implementations that
  * are expensive route it through `Artifacts.cached` so diff and reconcile
@@ -61,20 +66,22 @@ export const bundleSource = (spec: {
   readonly build: (
     ctx: SourceContext,
   ) => Effect.Effect<Bundle.BundleOutput, SourceError, SourceServices>;
+  readonly hashInput?: (ctx: SourceContext) => Effect.Effect<string | undefined>;
   readonly watch: (
     ctx: DevContext,
   ) => Effect.Effect<Stream.Stream<Bundle.BundleWatchEvent, SourceError, any>, SourceError, any>;
 }): SourceProvider => ({
   ownsAssets: false,
-  build: (ctx) =>
-    spec.build(ctx).pipe(
-      Effect.map((bundle) => ({
-        bundle,
-        assets: undefined,
-        hash: { bundle: bundle.hash },
-      })),
-    ),
-  hash: (ctx) => spec.build(ctx).pipe(Effect.map((bundle) => ({ bundle: bundle.hash }))),
+  build: Effect.fn(function* (ctx) {
+    const bundle = yield* spec.build(ctx);
+    const input = yield* spec.hashInput?.(ctx) ?? Effect.undefined;
+    return { bundle, assets: undefined, hash: { bundle: bundle.hash, input } };
+  }),
+  hash: Effect.fn(function* (ctx) {
+    const bundle = yield* spec.build(ctx);
+    const input = yield* spec.hashInput?.(ctx) ?? Effect.undefined;
+    return { bundle: bundle.hash, input };
+  }),
   dev: (ctx) =>
     // oxlint-disable-next-line effecttsgo/any-unknown-in-error-context -- watch requirements beyond `SourceDevServices` (Rolldown's `WorkerBundle`) are provided by the source module's `make` layers
     spec.watch(ctx).pipe(Effect.map((bundles) => ({ mode: "bundle", bundles }) as SourceDevHandle)),

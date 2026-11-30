@@ -41,10 +41,14 @@ export default class ViteEffectWorker extends Cloudflare.Website.Vite<ViteEffect
   {
     main: import.meta.url,
     rootDir: import.meta.dirname,
+    entryWrapper: "./entry-wrapper",
     workersDev: true,
     compatibility: { date: "2026-11-01", flags: ["nodejs_compat"] },
     dev: { port: 0 },
-    memo: { include: ["vite.config.ts", "worker.ts", "package.json", "src/**"], lockfile: true },
+    memo: {
+      include: ["vite.config.ts", "worker.ts", "entry-wrapper.ts", "package.json", "src/**"],
+      lockfile: true,
+    },
   },
   Effect.gen(function* () {
     const messages = yield* Messages;
@@ -60,10 +64,19 @@ export default class ViteEffectWorker extends Cloudflare.Website.Vite<ViteEffect
     );
 
     return {
+      greet: (name: string) => Effect.succeed(`Hello, ${name}!`),
       fetch: Effect.gen(function* () {
         const request = yield* Cloudflare.Request;
         const { pathname, searchParams } = new URL(request.url);
         const id = searchParams.get("id") ?? "";
+        if (pathname === "/api/wrapper") {
+          const context = yield* Cloudflare.WorkerExecutionContext;
+          const { raw } = yield* context.exports.default().pipe(Effect.orDie);
+          const greet: (name: string) => Promise<unknown> = Reflect.get(raw, "greet");
+          const message = yield* Effect.promise(() => Reflect.apply(greet, raw, ["Vite RPC"]));
+          if (typeof message !== "string") throw new Error("Expected a string RPC result");
+          return HttpServerResponse.text(message);
+        }
         if (pathname === "/api/enqueue" && request.method === "POST") {
           yield* producer.send(id).pipe(Effect.orDie);
           return HttpServerResponse.empty({ status: 202 });

@@ -24,6 +24,7 @@ import type { SourceContext, SourceDevHandle, SourceProvider } from "../Source.t
 import { runViteBuildChild } from "../ViteChild.ts";
 import { resolveViteMain } from "../ViteMain.ts";
 import type { ViteOptions } from "../Worker.ts";
+import { entryWrapperForHash } from "./shared.ts";
 import {
   describeViteEffectEntry,
   VITE_EFFECT_ENTRY,
@@ -363,12 +364,19 @@ export const hashViteInput = Effect.fn(function* <E, R>(
  */
 export const makeViteSource = (vite: ViteOptions, main?: string | null): SourceProvider => {
   const describeEntry = (ctx: SourceContext) =>
-    describeViteEffectEntry(main, ctx.entry, ctx.stack, vite.serverEntry);
+    describeViteEffectEntry(main, ctx.entry, ctx.stack, vite.serverEntry, vite.entryWrapper);
   const hashInput = (ctx: SourceContext, root: string, input: string) => {
     const entry = describeEntry(ctx);
     return entry === undefined
       ? Effect.succeed(input)
-      : sha256Object([input, { ...entry, mainPath: nodePath.relative(root, entry.mainPath) }]);
+      : sha256Object([
+          input,
+          {
+            ...entry,
+            mainPath: nodePath.relative(root, entry.mainPath),
+            entryWrapper: entryWrapperForHash(entry.entryWrapper, root),
+          },
+        ]);
   };
   return {
     ownsAssets: true,
