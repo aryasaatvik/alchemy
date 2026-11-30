@@ -5,14 +5,18 @@ import type { CloudflareVitePluginOptions } from "@alchemy.run/cloudflare-runtim
 import { initialCwd } from "alchemy/Util/Node";
 import type * as vite from "vite";
 import type { SourceContext } from "../Source.ts";
-import { makeEffectVirtualEntry } from "./Rolldown.ts";
+import {
+  describeEffectExports,
+  makeEffectVirtualEntry,
+  type EffectEntryExport,
+} from "./Rolldown.ts";
 
 export const VITE_EFFECT_ENTRY = "virtual:alchemy/vite-effect";
 const RESOLVED_ENTRY = `\0${VITE_EFFECT_ENTRY}`;
 
 export interface ViteEffectEntry {
   readonly mainPath: string;
-  readonly exports: Extract<SourceContext["entry"], { kind: "effect" }>["exports"];
+  readonly exports: readonly EffectEntryExport[];
   readonly stack: SourceContext["stack"];
   readonly serverEntry?: string;
 }
@@ -26,8 +30,8 @@ export const describeViteEffectEntry = (
   if (entry.kind === "external" || main == null) return;
   return {
     mainPath: main.startsWith("file:") ? fileURLToPath(main) : path.resolve(initialCwd, main),
-    exports: entry.exports,
-    stack,
+    exports: describeEffectExports(entry.exports),
+    stack: { name: stack.name, stage: stack.stage },
     serverEntry,
   };
 };

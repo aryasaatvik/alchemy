@@ -80,7 +80,7 @@ const bundleWorkerEntry = Effect.fn(function* (entry: string, generated = false)
         plugins: [
           cloudflare({ compatibilityDate: "2025-04-01", compatibilityFlags: ["nodejs_compat"] }),
           generated
-            ? virtualEntry(makeEffectVirtualEntry({}, { name: "runtime-entry", stage: "test" }))
+            ? virtualEntry(makeEffectVirtualEntry([], { name: "runtime-entry", stage: "test" }))
             : undefined,
           {
             name: "collect-modules",

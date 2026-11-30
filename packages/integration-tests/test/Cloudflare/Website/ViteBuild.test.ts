@@ -1,7 +1,13 @@
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import { CloudflareEnvironment } from "@alchemy.run/cloudflare/CloudflareEnvironment";
+import { makeSourceContext } from "@alchemy.run/cloudflare/Workers/Source";
+import { viteBuild } from "@alchemy.run/cloudflare/Workers/Sources/Vite";
+import { describeViteEffectEntry } from "@alchemy.run/cloudflare/Workers/Sources/ViteEffectEntry";
 import { describe, expect } from "@alchemy.run/test";
 import * as Test from "@alchemy.run/test/Alchemy";
+import * as Stack from "alchemy/Stack";
+import { Stage } from "alchemy/Stage";
+import { inMemoryState } from "alchemy/State";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import { MinimumLogLevel } from "effect/References";
@@ -9,6 +15,7 @@ import * as pathe from "pathe";
 import { cloneFixture } from "../Utils/Fixture.ts";
 import { expectResponse } from "../Utils/Http.ts";
 import { expectWorkerExists, waitForWorkerToBeDeleted } from "../Utils/Worker.ts";
+import { loadViteEffectWorker } from "./ViteEffect.fixture.ts";
 
 // The build output of a `Website.Vite` Worker, mirroring
 // `@cloudflare/vite-plugin`'s `explicit-resource-management` and
@@ -49,6 +56,57 @@ const expectText = (url: string, expected: string, status = 200) =>
   );
 
 describe("Website.Vite build output", () => {
+  devTest(
+    "Vite build child bundles the Effect Worker, Durable Object, and Workflow",
+    Effect.gen(function* () {
+      const Worker = yield* loadViteEffectWorker;
+      // Evaluate the fixture for its real init-time export records, without
+      // planning or applying anything against a Cloudflare account.
+      const stack = yield* Stack.make({
+        name: "ViteEffectBuild",
+        providers: Cloudflare.providers(),
+        state: inMemoryState(),
+      })(Worker).pipe(Effect.provideService(Stage, "test"));
+      const props = stack.output.Props;
+      const compatibility = { date: "2026-11-01", flags: ["nodejs_compat"] };
+      const source = makeSourceContext({
+        id: "ViteEffectWorker",
+        fqn: "ViteEffectWorker",
+        workerName: "vite-effect-worker",
+        props,
+        compatibility,
+        stack,
+      });
+      const entry = describeViteEffectEntry(
+        props.main,
+        source.entry,
+        source.stack,
+        props.vite?.serverEntry,
+      );
+      if (entry === undefined || props.vite?.rootDir === undefined) {
+        return yield* Effect.die(
+          new Error("Expected a Vite Effect Worker entry and root directory"),
+        );
+      }
+
+      const output = yield* viteBuild(
+        props.vite.rootDir,
+        {},
+        { compatibilityDate: compatibility.date, compatibilityFlags: compatibility.flags },
+        source.fqn,
+        entry,
+      );
+      const bundle = yield* output.serverBundle;
+      expect(output.clientDirectory).toBeDefined();
+      expect(bundle).toBeDefined();
+      const content = bundle!.files[0].content;
+      const code = typeof content === "string" ? content : new TextDecoder().decode(content);
+      expect(code).toMatch(/export \{[^}]*\bReceipt\b[^}]*\}/);
+      expect(code).toMatch(/export \{[^}]*\bNativeEngine\b[^}]*\}/);
+    }),
+    { tags: ["provider:cloudflare", "provider:cloudflare:website", "local"], timeout: 90_000 },
+  );
+
   for (const mode of ["live", "dev"] as const satisfies ReadonlyArray<Mode>) {
     // `explicit-resource-management`: workerd runs `using` natively, so the
     // Worker build keeps it and the Worker disposes in reverse order.

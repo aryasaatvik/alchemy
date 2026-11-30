@@ -173,7 +173,7 @@ export const WorkerBundle = Shared.makeWorkerBundle<WorkerBundleOptions, Additio
     import("@alchemy.run/cloudflare-runtime/rolldown").then((module) => module.default),
   virtualEntry: (options) =>
     options.entry.kind === "effect"
-      ? makeEffectVirtualEntry(options.entry.exports, options.stack)
+      ? makeEffectVirtualEntry(describeEffectExports(options.entry.exports), options.stack)
       : undefined,
   moduleRules: (options, main) =>
     realGlobs(options.rules).pipe(Effect.map((rules) => toModuleRules(main, rules))),
@@ -189,21 +189,41 @@ const exportClass = (name: string, base: string, local: string) =>
     ? `export class ${name} extends ${base} {}`
     : `const ${local} = class extends ${base} {};\nexport { ${local} as ${JSON.stringify(name)} };`;
 
-export const makeEffectVirtualEntry = (
+/** The code generator needs names and migration data, not runtime closures. */
+export type EffectEntryExport = { readonly name: string } & (
+  | { readonly kind: "durableObject" | "workflow" }
+  | { readonly kind: "sqlMigrations"; readonly snapshot: SqlMigrationSnapshot }
+);
+
+export const describeEffectExports = (
   exports: Record<string, WorkerExport>,
+): EffectEntryExport[] => {
+  const description: EffectEntryExport[] = [];
+  for (const [name, entry] of Object.entries(exports)) {
+    if (isDurableObjectExport(entry) || isWorkflowExport(entry)) {
+      description.push({ name, kind: entry.kind });
+    } else if (entry.kind === "sqlMigrations") {
+      description.push({ name, kind: entry.kind, snapshot: entry.snapshot });
+    }
+  }
+  return description;
+};
+
+export const makeEffectVirtualEntry = (
+  exports: readonly EffectEntryExport[],
   stack: { name: string; stage: string },
   vite?: { framework: string | undefined },
 ) => {
   const doClasses: string[] = [];
   const wfClasses: string[] = [];
   const migrations: Record<string, SqlMigrationSnapshot> = {};
-  for (const [className, entry] of Object.entries(exports)) {
-    if (isDurableObjectExport(entry)) {
-      doClasses.push(className);
-    } else if (isWorkflowExport(entry)) {
-      wfClasses.push(className);
+  for (const entry of exports) {
+    if (entry.kind === "durableObject") {
+      doClasses.push(entry.name);
+    } else if (entry.kind === "workflow") {
+      wfClasses.push(entry.name);
     } else if (entry.kind === "sqlMigrations") {
-      migrations[className] = entry.snapshot;
+      migrations[entry.name] = entry.snapshot;
     }
   }
   const hasMigrations = Object.keys(migrations).length > 0;
