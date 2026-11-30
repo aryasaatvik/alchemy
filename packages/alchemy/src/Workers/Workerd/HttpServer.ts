@@ -1,9 +1,11 @@
 import type * as cf from "@cloudflare/workers-types";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as EffectHttp from "effect/http/HttpEffect";
-import { ClientAbort } from "effect/http/HttpServerError";
+import { causeResponse, ClientAbort } from "effect/http/HttpServerError";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Layer from "effect/Layer";
@@ -40,17 +42,13 @@ export const makeRequestEffect = <Req = never>(
         }),
     });
 
-    // `toHandled` runs the request uninterruptibly; the handler opts back in,
-    // as `HttpRouter` routes do, so a client abort reaches it.
-    return yield* toHandledWebResponse(
-      signal ? Effect.interruptible(safeHandler) : safeHandler,
-    ).pipe(
+    return yield* toHandledWebResponse(safeHandler, signal, ctx).pipe(
       Effect.provide([
         Layer.succeed(HttpServerRequest.HttpServerRequest, request),
         Layer.succeed(Request, webRequest as any),
       ]),
     );
-  }).pipe(interruptOnClientAbort(signal, ctx)) as any;
+  }) as any;
 };
 
 /**
@@ -64,26 +62,25 @@ export const makeRequestEffect = <Req = never>(
  * finalizers finish.
  */
 const interruptOnClientAbort =
-  (signal: AbortSignal | undefined, ctx: cf.ExecutionContext | undefined) =>
+  (signal: AbortSignal, ctx: cf.ExecutionContext) =>
   <A, E, R>(self: Effect.Effect<A, E, R>) =>
-    signal === undefined || ctx === undefined
-      ? self
-      : Effect.withFiber((fiber) => {
-          const onAbort = () => {
-            ctx.waitUntil(new Promise<void>((resolve) => fiber.addObserver(() => resolve())));
-            fiber.interruptUnsafe(undefined, ClientAbort.annotation);
-          };
-          if (signal.aborted) {
-            onAbort();
-          } else {
-            signal.addEventListener("abort", onAbort, { once: true });
-            fiber.addObserver(() => signal.removeEventListener("abort", onAbort));
-          }
-          return self;
-        });
+    Effect.withFiber((fiber) => {
+      if (signal.aborted) {
+        return Effect.failCause(Cause.annotate(Cause.interrupt(), ClientAbort.annotation));
+      }
+      const onAbort = () => {
+        ctx.waitUntil(new Promise<void>((resolve) => fiber.addObserver(() => resolve())));
+        fiber.interruptUnsafe(undefined, ClientAbort.annotation);
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      fiber.addObserver(() => signal.removeEventListener("abort", onAbort));
+      return self;
+    });
 
 const toHandledWebResponse = <Req>(
   handler: Effect.Effect<HttpServerResponse.HttpServerResponse, never, Req>,
+  signal: AbortSignal | undefined,
+  ctx: cf.ExecutionContext | undefined,
 ) =>
   Effect.gen(function* () {
     // `toHandled` exposes the final response through this callback, not its
@@ -98,10 +95,13 @@ const toHandledWebResponse = <Req>(
     const lifetime = Context.getOption(context, EventLifetime);
     const eventScope = Context.getOption(context, Scope.Scope);
 
-    yield* EffectHttp.toHandled(
+    // `toHandled` masks interruption while writing the response and closing
+    // the request scope. The route itself must remain cancellable.
+    const route = signal === undefined ? handler : Effect.interruptible(handler);
+    const handled = EffectHttp.toHandled(
       Option.isSome(lifetime) && Option.isSome(eventScope)
-        ? Effect.provideService(handler, Scope.Scope, eventScope.value)
-        : handler,
+        ? Effect.provideService(route, Scope.Scope, eventScope.value)
+        : route,
       (request, response) =>
         Effect.gen(function* () {
           const withoutBody = request.method === "HEAD";
@@ -116,6 +116,33 @@ const toHandledWebResponse = <Req>(
           );
         }),
     );
+
+    if (signal === undefined || ctx === undefined) {
+      yield* handled;
+    } else {
+      // An interrupted fiber still exits with its cause after delivering the
+      // response. Handle that exit in the caller so it can return the response.
+      const fiber = yield* handled.pipe(
+        interruptOnClientAbort(signal, ctx),
+        Effect.forkChild({ startImmediately: true, uninterruptible: "inherit" }),
+      );
+      const exit = yield* Fiber.await(fiber);
+      if (exit._tag === "Failure") {
+        const cause = exit.cause;
+        if (
+          !cause.reasons.some(
+            (reason) => reason._tag === "Interrupt" && reason.annotations.has(ClientAbort.key),
+          )
+        ) {
+          return yield* Effect.failCause(cause);
+        }
+        if (!(yield* Deferred.isDone(webResponse))) {
+          // A pre-aborted request exits before `toHandled` can write anything.
+          const [response] = yield* causeResponse(cause);
+          return HttpServerResponse.toWeb(response, { context });
+        }
+      }
+    }
     return yield* Deferred.await(webResponse);
   });
 
