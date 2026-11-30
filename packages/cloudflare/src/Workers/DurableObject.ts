@@ -1424,14 +1424,14 @@ export const DurableObject: DurableObjectClass = taggedFunction(
         ]
       | [
           name: string,
-          impl: Effect.Effect<Effect.Effect<DurableObject<any>, never, DurableObjectState>>,
+          impl: Effect.Effect<DurableObjectShape | Effect.Effect<DurableObjectShape>>,
           // phantom argument
           isClassForm?: true,
         ]
       | [
           name: string,
           props: InlineDurableObjectProps,
-          impl: Effect.Effect<Effect.Effect<DurableObject<any>, never, DurableObjectState>>,
+          impl: Effect.Effect<DurableObjectShape | Effect.Effect<DurableObjectShape>>,
         ]
   ) {
     if (args.length === 0) {
@@ -1563,20 +1563,15 @@ export const DurableObject: DurableObjectClass = taggedFunction(
         containers: (args[1] as DurableObjectBindingProps)?.containers,
       };
     } else if (Effect.isEffect(propsOrImpl)) {
-      // inline Effect DO
+      // The tagged inline overload already supplies two phases. The
+      // untagged overload can return the shape directly from its init.
       return effectClass(
-        Effect.tap(binding(undefined, classProps?.transferredFrom, classProps?.errors), () =>
-          make(propsOrImpl as any).pipe(
-            Effect.provideService(
-              DurableObjectState,
-              fromDurableObjectState(
-                // everything is lazy, so this should build a proper mock
-                {
-                  storage: {},
-                } as any,
-              ),
-            ),
+        make(
+          Effect.map(propsOrImpl, (shape) =>
+            Effect.isEffect(shape) ? shape : Effect.succeed(shape),
           ),
+        ).pipe(
+          Effect.provideService(DurableObjectState, fromDurableObjectState({ storage: {} } as any)),
         ),
       );
     } else {

@@ -19,12 +19,21 @@ export default Cloudflare.Worker(
   Effect.gen(function* () {
     const receipts = yield* Receipt;
     const greeting = yield* Greeting;
+    const inline = yield* Cloudflare.DurableObject(
+      "INLINE_RECEIPT",
+      { className: "InlineReceipt" },
+      Effect.succeed({ read: () => Effect.succeed("inline durable object") }),
+    );
     return {
       fetch: Effect.gen(function* () {
         const request = yield* HttpServerRequest;
         const url = new URL(request.url, "http://worker");
         if (url.pathname === "/receipt") {
           const value = yield* receipts.getByName("test").read().pipe(Effect.orDie);
+          return HttpServerResponse.text(value);
+        }
+        if (url.pathname === "/inline") {
+          const value = yield* inline.getByName("test").read().pipe(Effect.orDie);
           return HttpServerResponse.text(value);
         }
         if (url.pathname === "/workflow") {
