@@ -547,7 +547,11 @@ export const LocalWorkerProvider = () =>
             : undefined,
           viteEnvironments: props.vite?.viteEnvironments,
           viteRootDir: props.vite?.rootDir,
-          bundleOptions,
+          // Vite hashes its own plain entry description above. Its runtime
+          // does not consume the Rolldown entry's constructors and services.
+          bundleOptions: viteEffectEntry
+            ? { ...bundleOptions, entry: { kind: "effect" as const, exports: {} } }
+            : bundleOptions,
           assets: props.assets,
           dev,
           crons: Array.from(new Set([...getCronBindings(bindings), ...(props.crons ?? [])])),
