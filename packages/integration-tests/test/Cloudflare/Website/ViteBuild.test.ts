@@ -1,6 +1,7 @@
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import { CloudflareEnvironment } from "@alchemy.run/cloudflare/CloudflareEnvironment";
 import { makeSourceContext } from "@alchemy.run/cloudflare/Workers/Source";
+import { makeEffectVirtualEntry } from "@alchemy.run/cloudflare/Workers/Sources/Rolldown";
 import { viteBuild } from "@alchemy.run/cloudflare/Workers/Sources/Vite";
 import { describeViteEffectEntry } from "@alchemy.run/cloudflare/Workers/Sources/ViteEffectEntry";
 import { describe, expect } from "@alchemy.run/test";
@@ -120,6 +121,63 @@ const localWebsite = {
   tags: ["provider:cloudflare", "provider:cloudflare:website", "local"],
 } as const;
 
+describe("Effect Worker entry generator", () => {
+  const stack = { name: "EntryWrapper", stage: "test" };
+  const exports = [
+    { name: "Counter", kind: "durableObject" },
+    { name: "Delivery", kind: "workflow" },
+  ] as const;
+
+  devTest(
+    "wraps the default Worker before enabling the runtime RPC adapters",
+    Effect.sync(() => {
+      const entryWrapper = "./wrapper.ts";
+      const vite = makeEffectVirtualEntry(exports, stack, { framework: undefined, entryWrapper })(
+        "./worker.ts",
+      );
+      const vitest = makeEffectVirtualEntry(exports, stack, { vitest: true, entryWrapper })(
+        "./worker.ts",
+      );
+      const rolldown = makeEffectVirtualEntry(exports, stack, { entryWrapper })("./worker.ts");
+      expect(vite).toContain(
+        "export default withRpcProxy(wrap(makeWorkerBridge(WorkerEntrypoint, meta)))",
+      );
+      expect(vitest).toContain(
+        "export default withRpcPrototype(wrap(makeWorkerBridge(WorkerEntrypoint, meta)))",
+      );
+      expect(rolldown).toContain("export default wrap(makeWorkerBridge(WorkerEntrypoint, meta))");
+      for (const code of [vite, vitest, rolldown]) {
+        expect(code.match(/wrap\(/g)).toHaveLength(1);
+        expect(code).toContain('DurableObjectBridge("Counter")');
+        expect(code).toContain('WorkflowBridgeFn("Delivery")');
+      }
+    }),
+    localWebsite,
+  );
+
+  devTest(
+    "rejects a missing default function and a wrapper that returns a non-class value at evaluation",
+    Effect.sync(() => {
+      const entryWrapper = "./bad-wrapper.ts";
+      const code = makeEffectVirtualEntry([], stack, { entryWrapper })("./worker.ts");
+      const evaluate = new Function(
+        "entryWrapperModule",
+        "entrypoint",
+        "WorkerEntrypoint",
+        "makeWorkerBridge",
+        code.replace(/^import .*;$/gm, "").replace("export default", "return"),
+      );
+      const evaluateWith = (wrapper: unknown) =>
+        evaluate(wrapper, {}, class WorkerEntrypoint {}, (base: unknown) => base);
+      expect(() => evaluateWith({})).toThrow("entryWrapper must default-export a function");
+      expect(() => evaluateWith({ default: () => ({}) })).toThrow(
+        "entryWrapper must return a WorkerEntrypoint class",
+      );
+    }),
+    localWebsite,
+  );
+});
+
 describe("Website.Vite build output", () => {
   devTest(
     "Vite Effect entry prefers the framework index over an auxiliary entry",
@@ -160,6 +218,32 @@ describe("Website.Vite build output", () => {
       expect(Exit.isFailure(exit) && String(Cause.squash(exit.cause))).toContain(
         "A Vite hook replaced the Worker input",
       );
+    }),
+    localWebsite,
+  );
+
+  devTest(
+    "an entry wrapper requires an Effect Worker implementation",
+    Effect.gen(function* () {
+      const entryWrapper = "./wrapper.ts";
+      expect(() => Cloudflare.Website.Vite("ExternalSite", { entryWrapper })).toThrow(
+        "entryWrapper requires an Effect Worker implementation",
+      );
+      const stack = Stack.make({
+        name: "ExternalWorker",
+        providers: Cloudflare.providers(),
+        state: inMemoryState(),
+      });
+      for (const props of [{ main: "./worker.ts" }, { script: "export default {}" }]) {
+        const exit = yield* Effect.exit(
+          stack(Cloudflare.Worker("ExternalWorker", { ...props, entryWrapper })).pipe(
+            Effect.provideService(Stage, "test"),
+          ),
+        );
+        expect(Exit.isFailure(exit) && String(Cause.squash(exit.cause))).toContain(
+          "entryWrapper requires a bundled Effect Worker implementation",
+        );
+      }
     }),
     localWebsite,
   );
@@ -210,6 +294,7 @@ describe("Website.Vite build output", () => {
         source.entry,
         source.stack,
         props.vite?.serverEntry,
+        props.vite?.entryWrapper,
       );
       if (entry === undefined || props.vite?.rootDir === undefined) {
         return yield* Effect.die(
@@ -231,6 +316,7 @@ describe("Website.Vite build output", () => {
       const code = typeof content === "string" ? content : new TextDecoder().decode(content);
       expect(code).toMatch(/export \{[^}]*\bReceipt\b[^}]*\}/);
       expect(code).toMatch(/export \{[^}]*\bNativeEngine\b[^}]*\}/);
+      expect(code).toContain("x-entry-wrapper");
     }),
     { tags: ["provider:cloudflare", "provider:cloudflare:website", "local"], timeout: 90_000 },
   );

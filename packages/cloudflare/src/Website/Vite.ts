@@ -22,7 +22,9 @@ import {
 import { Framework, frameworkPlanStub } from "./Framework.ts";
 
 export interface ViteProps<Bindings extends WorkerBindingProps = {}>
-  extends Omit<WorkerProps<Bindings>, "vite" | "main" | "assets" | "rules">, ViteOptions {
+  extends
+    Omit<WorkerProps<Bindings>, "vite" | "main" | "assets" | "rules" | "entryWrapper">,
+    ViteOptions {
   /**
    * Optional configuration for static asset routing behavior.
    * Supports `runWorkerFirst`, `htmlHandling`, `notFoundHandling`, etc.
@@ -356,6 +358,32 @@ type ViteEffectProps = InputProps<
  * const site = yield* Website;
  * ```
  *
+ * ### Report exceptions with Sentry
+ * Install `@sentry/cloudflare` and provide a `SENTRY_DSN` binding.
+ *
+ * **Example:** Instrument the generated Worker entry
+ * ```typescript
+ * // sentry.ts
+ * import type { WorkerEntryWrapper } from "@alchemy.run/cloudflare";
+ * import { withSentry } from "@sentry/cloudflare";
+ *
+ * const wrap: WorkerEntryWrapper<{ SENTRY_DSN: string }> = (worker) =>
+ *   withSentry((env) => ({ dsn: env.SENTRY_DSN }), worker);
+ * export default wrap;
+ * ```
+ *
+ * ```typescript
+ * import * as Cloudflare from "@alchemy.run/cloudflare";
+ * import * as Effect from "effect/Effect";
+ * import * as HttpServerResponse from "effect/http/HttpServerResponse";
+ *
+ * export default class App extends Cloudflare.Website.Vite<App>()(
+ *   "App",
+ *   { main: import.meta.url, entryWrapper: "./sentry.ts" },
+ *   Effect.succeed({ fetch: Effect.succeed(HttpServerResponse.text("Hello")) }),
+ * ) {}
+ * ```
+ *
  * @resource
  * @product Website
  * @category Workers & Compute
@@ -438,6 +466,11 @@ export const Vite: {
     effect: boolean,
   ) => {
     const validate = (props: InputProps<ViteProps> | undefined) => {
+      if (!effect && props?.entryWrapper !== undefined) {
+        throw new Error(
+          `Website.Vite "${id}" entryWrapper requires an Effect Worker implementation`,
+        );
+      }
       if (effect && (props?.script !== undefined || props?.source !== undefined)) {
         throw new Error(
           `Website.Vite "${id}" cannot combine an Effect implementation with script or source`,
@@ -447,12 +480,13 @@ export const Vite: {
     if (!Effect.isEffect(propsEff)) validate(propsEff);
     return Effect.map(Effect.isEffect(propsEff) ? propsEff : Effect.succeed(propsEff), (props) => {
       validate(props);
+      const { entryWrapper, ...workerProps } = props ?? {};
       return {
-        ...props,
+        ...workerProps,
         main: effect ? props?.main : null,
         vite: {
           main: effect ? undefined : props?.main,
-          ...(effect && { serverEntry: props?.serverEntry }),
+          ...(effect && { serverEntry: props?.serverEntry, entryWrapper }),
           prerenderWorker: props?.prerenderWorker,
           rootDir: props?.rootDir,
           mode: props?.mode,

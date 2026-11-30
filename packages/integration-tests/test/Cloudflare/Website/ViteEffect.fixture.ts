@@ -7,16 +7,23 @@ import * as Schema from "effect/Schema";
 import * as path from "pathe";
 import { cloneFixture } from "../Utils/Fixture.ts";
 
+const cloneViteEffectFixture = () =>
+  cloneFixture(path.resolve(import.meta.dirname, "fixtures/vite-effect-tanstack"), {
+    prefix: "alchemy-vite-effect-",
+    tempRoot: path.resolve(import.meta.dirname, "../../../.tmp"),
+  });
+
 export const loadViteEffectWorker = Effect.gen(function* () {
-  const rootDir = yield* cloneFixture(
-    path.resolve(import.meta.dirname, "fixtures/vite-effect-tanstack"),
-    {
-      prefix: "alchemy-vite-effect-",
-      tempRoot: path.resolve(import.meta.dirname, "../../../.tmp"),
-    },
-  );
+  const rootDir = yield* cloneViteEffectFixture();
   const { default: Worker }: typeof import("./fixtures/vite-effect-tanstack/worker.ts") =
     yield* Effect.promise(() => import(path.join(rootDir, "worker.ts")));
+  return Worker;
+});
+
+export const loadFailingViteEffectWorker = Effect.gen(function* () {
+  const rootDir = yield* cloneViteEffectFixture();
+  const { default: Worker }: typeof import("./fixtures/vite-effect-tanstack/failing-worker.ts") =
+    yield* Effect.promise(() => import(path.join(rootDir, "failing-worker.ts")));
   return Worker;
 });
 

@@ -30,6 +30,8 @@ export interface WorkerBundlePluginOptions {
   readonly stack: WorkerBundleOptions["stack"];
   /** Use the same compatibility date and flags in the Workers pool. */
   readonly compatibility: WorkerBundleOptions["compatibility"];
+  /** Wrap the default Effect Worker export. Relative paths resolve from the Vite project root. */
+  readonly entryWrapper?: string;
   /** Override the Worker's Rolldown build options. */
   readonly build?: WorkerBundleOptions["extraOptions"];
   /**
@@ -127,6 +129,7 @@ const readWorker = async (
  */
 export const workerBundle = (options: WorkerBundlePluginOptions): Plugin => {
   let main: string;
+  let root: string;
   let server: ViteDevServer | undefined;
   let projectDefines: EnvironmentOptions["define"];
   let declarationResolve: EnvironmentOptions["resolve"];
@@ -150,7 +153,8 @@ export const workerBundle = (options: WorkerBundlePluginOptions): Plugin => {
       },
     },
     configResolved(config) {
-      const entry = path.resolve(config.root, options.main);
+      root = config.root;
+      const entry = path.resolve(root, options.main);
       main = path.normalize(config.resolve.preserveSymlinks ? entry : realpathSync(entry));
       const declaration = config.environments[declarationEnvironment];
       if (
@@ -189,7 +193,12 @@ export const workerBundle = (options: WorkerBundlePluginOptions): Plugin => {
             main,
             stack: options.stack,
             compatibility: options.compatibility,
-            entry: { kind: "vitest", exports: worker.exports },
+            entry: {
+              kind: "vitest",
+              exports: worker.exports,
+              entryWrapper: options.entryWrapper,
+              root,
+            },
             extraOptions: options.build ?? worker.build,
             rules: worker.rules,
           });

@@ -27,6 +27,7 @@ import type { Self as SelfService } from "alchemy/Self";
 import { isPathWithin } from "alchemy/Util/isPathWithin";
 import type { WebhookHost } from "alchemy/WebhookHost";
 import type { TcpSocket } from "alchemy/Workers/Workerd/Socket";
+import type { WorkerEntrypoint } from "cloudflare:workers";
 import type { ConfigError } from "effect/Config";
 import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -590,6 +591,13 @@ export interface WorkerPreviewOptions {
   tag?: string;
 }
 
+/** Default export of a module supplied as an Effect Worker's `entryWrapper`. */
+export type WorkerEntryWrapper<Env = unknown> = (
+  worker: new (
+    ...args: ConstructorParameters<typeof WorkerEntrypoint<Env>>
+  ) => WorkerEntrypoint<Env>,
+) => new (...args: ConstructorParameters<typeof WorkerEntrypoint<Env>>) => WorkerEntrypoint<Env>;
+
 export interface WorkerProps<
   // PERF: unconstrained for the same reason as `Worker<Bindings>` above —
   // the `extends WorkerBindingProps` proof is expensive for generic mapped
@@ -803,6 +811,14 @@ export interface WorkerProps<
    * props (where `main` means something else) can clear it.
    */
   main?: string | null;
+  /**
+   * Module whose default export takes and returns a WorkerEntrypoint class
+   * ({@link WorkerEntryWrapper}). Relative paths resolve from the deploy
+   * working directory (or the Vite project root for a Vite Worker). Absolute
+   * paths and package specifiers also work. Only the default Effect Worker
+   * export is wrapped. Durable Object and Workflow exports bypass the wrapper.
+   */
+  entryWrapper?: string;
   /**
    * Raw module source for the Worker. When provided, bundling is bypassed
    * entirely and this string is uploaded as a single ESM module
@@ -1283,6 +1299,14 @@ export interface ViteOptions {
    * `src/server`, before resolving a bare specifier. Virtual module ids go directly to Vite.
    */
   serverEntry?: string;
+  /**
+   * Module whose default export takes and returns a WorkerEntrypoint class
+   * ({@link WorkerEntryWrapper}). Relative paths resolve from the Vite project
+   * root, including extensionless TypeScript paths. Absolute paths and package
+   * specifiers also work. Only the default Effect Worker export is wrapped.
+   * Durable Object and Workflow exports bypass the wrapper.
+   */
+  entryWrapper?: string;
   /**
    * Root directory passed to Vite's `root` option.
    * Defaults to the current working directory (`process.cwd()`).
@@ -3012,6 +3036,32 @@ const withDeclarationRef = <P extends Pick<ResourceClass<Worker>, "ref">>(platfo
  * };
  * ```
  *
+ * ### Report exceptions with Sentry
+ * Install `@sentry/cloudflare` and provide a `SENTRY_DSN` binding.
+ *
+ * **Example:** Instrument the generated Worker entry
+ * ```typescript
+ * // sentry.ts
+ * import type { WorkerEntryWrapper } from "@alchemy.run/cloudflare";
+ * import { withSentry } from "@sentry/cloudflare";
+ *
+ * const wrap: WorkerEntryWrapper<{ SENTRY_DSN: string }> = (worker) =>
+ *   withSentry((env) => ({ dsn: env.SENTRY_DSN }), worker);
+ * export default wrap;
+ * ```
+ *
+ * ```typescript
+ * import * as Cloudflare from "@alchemy.run/cloudflare";
+ * import * as Effect from "effect/Effect";
+ * import * as HttpServerResponse from "effect/http/HttpServerResponse";
+ *
+ * export default class App extends Cloudflare.Worker<App>()(
+ *   "App",
+ *   { main: import.meta.url, entryWrapper: "./sentry.ts" },
+ *   Effect.succeed({ fetch: Effect.succeed(HttpServerResponse.text("Hello")) }),
+ * ) {}
+ * ```
+ *
  * @resource
  * @product Workers
  * @category Workers & Compute
@@ -3170,14 +3220,32 @@ export const Worker: ResourceClassLike<Worker> & {
       // never reads `WorkerAsyncBindings` (#3227). The lazy import also defers
       // its `isWorker` access until this module has initialized.
       // `props` is `undefined` for a bare tag whose `.make` Layer has not built yet.
-      onCreate: (resource, props) =>
-        globalThis.__ALCHEMY_RUNTIME__
-          ? Effect.void
-          : Effect.promise(() => import("./WorkerAsyncBindings.ts")).pipe(
-              Effect.flatMap(({ bindWorkerAsyncBindings }) =>
-                bindWorkerAsyncBindings(resource as Worker, props ?? {}),
-              ),
+      onCreate: (resource, props) => {
+        if (globalThis.__ALCHEMY_RUNTIME__) return Effect.void;
+        const worker = resource as Worker;
+        const config = worker.Props;
+        if (
+          (config?.entryWrapper !== undefined || config?.vite?.entryWrapper !== undefined) &&
+          (config.isExternal ||
+            config.main == null ||
+            config.script !== undefined ||
+            config.source !== undefined ||
+            (!config.vite &&
+              (config.bundle === false ||
+                (typeof config.main === "string" && config.main.endsWith(".py")))))
+        ) {
+          return Effect.die(
+            new Error(
+              `Worker "${worker.LogicalId}" entryWrapper requires a bundled Effect Worker implementation`,
             ),
+          );
+        }
+        return Effect.promise(() => import("./WorkerAsyncBindings.ts")).pipe(
+          Effect.flatMap(({ bindWorkerAsyncBindings }) =>
+            bindWorkerAsyncBindings(worker, props ?? {}),
+          ),
+        );
+      },
       createRuntimeContext: (id) => makeWorkerRuntimeContext(id),
       // Drop a `null` main and normalize a path `main` relative to the cwd,
       // then let `domain.dns` naming a non-Cloudflare DNS host compose

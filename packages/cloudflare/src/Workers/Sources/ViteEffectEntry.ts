@@ -19,13 +19,15 @@ export interface ViteEffectEntry {
   readonly exports: readonly EffectEntryExport[];
   readonly stack: SourceContext["stack"];
   readonly serverEntry?: string;
+  readonly entryWrapper?: string;
 }
 
 export const describeViteEffectEntry = (
   main: string | null | undefined,
   entry: SourceContext["entry"],
   stack: SourceContext["stack"],
-  serverEntry: string | undefined,
+  serverEntry?: string,
+  entryWrapper?: string,
 ): ViteEffectEntry | undefined => {
   if (entry.kind === "external" || main == null) return;
   return {
@@ -33,6 +35,7 @@ export const describeViteEffectEntry = (
     exports: describeEffectExports(entry.exports),
     stack: { name: stack.name, stage: stack.stage },
     serverEntry,
+    entryWrapper: entryWrapper ?? entry.entryWrapper,
   };
 };
 
@@ -112,7 +115,11 @@ export const viteEffectEntryPlugin = (
         if (importer !== RESOLVED_ENTRY) return;
         // Resolve from the project because the generated importer has no directory.
         const rootImporter = path.join(root, "package.json");
-        if (id === framework && !path.isAbsolute(id) && !/^[\w+.-]+:/.test(id)) {
+        if (
+          (id === framework || id === entry.entryWrapper) &&
+          !path.isAbsolute(id) &&
+          !/^[\w+.-]+:/.test(id)
+        ) {
           const relative = await this.resolve(path.resolve(root, id), rootImporter, {
             skipSelf: true,
           });
@@ -123,7 +130,10 @@ export const viteEffectEntryPlugin = (
     },
     load(id) {
       if (id === RESOLVED_ENTRY) {
-        return makeEffectVirtualEntry(entry.exports, entry.stack, { framework })(entry.mainPath);
+        return makeEffectVirtualEntry(entry.exports, entry.stack, {
+          framework,
+          entryWrapper: entry.entryWrapper,
+        })(entry.mainPath);
       }
     },
   };

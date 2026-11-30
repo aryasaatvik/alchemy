@@ -515,6 +515,7 @@ export const LocalWorkerProvider = () =>
             bundleOptions.entry,
             bundleOptions.stack,
             props.vite.serverEntry,
+            props.vite.entryWrapper,
           );
         return {
           id,

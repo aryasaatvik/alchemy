@@ -2,13 +2,16 @@ import * as Cloudflare from "@alchemy.run/cloudflare";
 import { workerBundle } from "@alchemy.run/cloudflare/Workers/Vitest";
 import { expect } from "@alchemy.run/test";
 import * as Test from "@alchemy.run/test/Alchemy";
+import { nodeLoaderArgs } from "alchemy/Util/Node";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as Path from "effect/Path";
+import * as ChildProcess from "effect/process/ChildProcess";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import { createServer } from "vite";
 
 const { test } = Test.make({ providers: Cloudflare.providers(), dev: true });
@@ -95,4 +98,30 @@ test.provider(
       expect(completed.status).toEqual({ status: "complete", output: "Hello, Worker!" });
     }).pipe(Effect.ensuring(stack.destroy().pipe(Effect.orDie))),
   { tags: ["provider:cloudflare", "provider:cloudflare:worker", "local"], timeout: 60_000 },
+);
+
+test(
+  "the real Workers Vitest pool captures bootstrap errors with Sentry and preserves request and RPC behavior",
+  Effect.gen(function* () {
+    const path = yield* Path.Path;
+    const config = path.join(import.meta.dirname, "fixtures/vitest-bundle/vitest.config.ts");
+    const cli = yield* path.fromFileUrl(
+      new URL("./vitest.mjs", import.meta.resolve("vitest/package.json")),
+    );
+    const loader = yield* Effect.sync(() => nodeLoaderArgs(config));
+    const handle = yield* ChildProcess.make("node", [...loader, cli, "run", "--config", config], {
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [code, output] = yield* Effect.all(
+      [
+        handle.exitCode,
+        Stream.merge(handle.stdout, handle.stderr).pipe(Stream.decodeText, Stream.mkString),
+      ],
+      { concurrency: "unbounded" },
+    );
+    if (code !== 0) return yield* Effect.fail(new Error(output));
+    expect(output).toMatch(/3 passed/);
+  }),
+  { tags: ["provider:cloudflare", "provider:cloudflare:worker", "local"], timeout: 90_000 },
 );
