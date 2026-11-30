@@ -60,8 +60,16 @@ export const workerdBuildOptions: SharedBuildOptions = {
   env: workerdModule.pipe(Effect.map(({ env }) => env as Record<string, unknown>)),
 };
 
+/** The shape and services captured when a named RPC entrypoint is yielded. */
+export interface EffectEntrypointExport {
+  readonly kind: "entrypoint";
+  readonly shape: object;
+  readonly services: Context.Context<never>;
+}
+
 export interface WorkerdWorkerBridgeOptions<Runtime extends WorkerRuntimeContextLike> {
   readonly entrypoint: any;
+  readonly exportName?: string;
   readonly stack: { readonly name: string; readonly stage: string };
   readonly buildOptions: SharedBuildOptions;
   /** The workerd handler methods the bridge installs (`fetch`, `queue`, …). */
@@ -88,11 +96,13 @@ export const makeWorkerBridge = <Runtime extends WorkerRuntimeContextLike>(
   Base: WorkerdEntrypointClass,
   options: WorkerdWorkerBridgeOptions<Runtime>,
 ) => {
+  const exportName = options.exportName ?? "default";
+  const named = exportName !== "default";
   const { build } = getWorkerExport<any, Runtime>(
     {
       entrypoint: options.entrypoint,
       stack: options.stack,
-      exportName: "default",
+      exportName,
     },
     options.buildOptions,
   );
@@ -107,10 +117,14 @@ export const makeWorkerBridge = <Runtime extends WorkerRuntimeContextLike>(
         get: (target, prop) => {
           if (typeof prop !== "string" || prop in target) return (target as any)[prop];
           return (...args: unknown[]) =>
-            target.event(
-              (built) => [dispatchRpcMethod(built.shape(), prop, args), Context.empty()] as const,
-              handleRpcExit,
-            );
+            target.event((built) => {
+              if (named) {
+                const { shape, services }: EffectEntrypointExport = built.export;
+                // Native named service bindings reject failures directly.
+                return [Effect.orDie(dispatchRpcMethod(shape, prop, args, exportName)), services];
+              }
+              return [dispatchRpcMethod(built.shape(), prop, args), Context.empty()];
+            }, handleRpcExit);
         },
       });
     }

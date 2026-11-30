@@ -136,17 +136,21 @@ export const toRpcEffect = (result: unknown): Effect.Effect<unknown, unknown, an
  * defect (the caller named something the worker never exported).
  */
 export const dispatchRpcMethod = (
-  shape: Record<string, unknown> | undefined,
+  shape: object | undefined,
   method: string,
   args: readonly unknown[],
+  exportName = "default",
 ): Effect.Effect<unknown, unknown, any> => {
   // Never `Object.prototype` members (`constructor`, `__proto__`, ...).
-  const dispatcher = method in Object.prototype ? undefined : shape?.[method];
+  const dispatcher =
+    shape === undefined || method in Object.prototype ? undefined : Reflect.get(shape, method);
   if (typeof dispatcher !== "function") {
     return Effect.die(
       new Error(
         `Method "${method}" not found on worker. ` +
-          `Make sure it's returned from the worker's default export.`,
+          (exportName === "default"
+            ? "Make sure it's returned from the worker's default export."
+            : `Make sure it's returned from the "${exportName}" entrypoint.`),
       ),
     );
   }

@@ -23,6 +23,12 @@ test.provider(
       expect(response.status).toBe(200);
       expect(response.headers["x-entry-wrapper"]).toBe("active");
       expect(yield* response.text).toBe("Hello, Vite RPC!");
+      const named = yield* HttpClient.get(new URL("/api/named", url));
+      expect(named.status).toBe(200);
+      expect(yield* named.text).toBe("Named hello, Vite RPC!");
+      const alias = yield* HttpClient.get(new URL("/api/alias", url));
+      expect(alias.status).toBe(200);
+      expect(yield* alias.text).toBe("Aliased hello, Vite RPC!");
       yield* exerciseViteEffectWorker(url!);
     }).pipe(Effect.ensuring(stack.destroy().pipe(Effect.orDie))),
   { tags: ["provider:cloudflare", "provider:cloudflare:website", "local"], timeout: 90_000 },

@@ -56,6 +56,18 @@ export default class ViteEffectWorker extends Cloudflare.Website.Vite<ViteEffect
     const receipts = yield* Receipt;
     const greet = yield* Workflows.RunWorkflow(Greet);
     const framework = yield* Cloudflare.Website.Framework;
+    yield* Cloudflare.Entrypoint(
+      "ViteApi",
+      Effect.succeed({
+        greet: (name: string) => Effect.succeed(`Named hello, ${name}!`),
+      }),
+    );
+    yield* Cloudflare.Entrypoint(
+      "vite-alias",
+      Effect.succeed({
+        greet: (name: string) => Effect.succeed(`Aliased hello, ${name}!`),
+      }),
+    );
 
     yield* Cloudflare.Queues.consumeQueueMessages<string>(
       messages,
@@ -69,9 +81,13 @@ export default class ViteEffectWorker extends Cloudflare.Website.Vite<ViteEffect
         const request = yield* Cloudflare.Request;
         const { pathname, searchParams } = new URL(request.url);
         const id = searchParams.get("id") ?? "";
-        if (pathname === "/api/wrapper") {
+        if (pathname === "/api/wrapper" || pathname === "/api/named" || pathname === "/api/alias") {
           const context = yield* Cloudflare.WorkerExecutionContext;
-          const { raw } = yield* context.exports.default().pipe(Effect.orDie);
+          const { raw } = yield* (
+            pathname === "/api/wrapper"
+              ? context.exports.default()
+              : context.exports[pathname === "/api/alias" ? "vite-alias" : "ViteApi"]()
+          ).pipe(Effect.orDie);
           const greet: (name: string) => Promise<unknown> = Reflect.get(raw, "greet");
           const message = yield* Effect.promise(() => Reflect.apply(greet, raw, ["Vite RPC"]));
           if (typeof message !== "string") throw new Error("Expected a string RPC result");

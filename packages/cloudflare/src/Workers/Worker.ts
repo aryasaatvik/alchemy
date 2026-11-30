@@ -1910,6 +1910,8 @@ const withDeclarationRef = <P extends Pick<ResourceClass<Worker>, "ref">>(platfo
  * `Cloudflare.WorkerEntrypoint` binds one of its named
  * `WorkerEntrypoint` class exports instead; `InferEnv` types the entry
  * as a `Fetcher` stub whose RPC methods are called directly.
+ * In an Effect Worker, declare and yield the named export with
+ * [`Cloudflare.Entrypoint`](#entrypoint).
  * ```typescript
  * const caller = yield* Cloudflare.Worker("Caller", {
  *   main: "./src/caller.ts",

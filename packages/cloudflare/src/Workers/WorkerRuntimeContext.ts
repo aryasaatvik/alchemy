@@ -1,3 +1,4 @@
+import type { EffectEntrypointExport } from "alchemy/Workers/Workerd/WorkerBridge";
 import {
   makeWorkerRuntimeContext as makeWorkerdRuntimeContext,
   type WorkerRuntimeContext,
@@ -10,7 +11,11 @@ import { WorkerExecutionContext, WorkerTypeId } from "./WorkerRuntime.ts";
 
 export type { WorkerRuntimeContext } from "alchemy/Workers/Workerd/WorkerRuntimeContext";
 
-export type WorkerExport = DurableObjectExport | WorkflowExport | SqlMigrationsExport;
+export type WorkerExport =
+  | DurableObjectExport
+  | EffectEntrypointExport
+  | WorkflowExport
+  | SqlMigrationsExport;
 
 export const makeWorkerRuntimeContext = (id: string): WorkerRuntimeContext =>
   makeWorkerdRuntimeContext(id, {

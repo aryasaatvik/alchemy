@@ -2955,6 +2955,7 @@ export const LiveWorkerProvider = () =>
                   parentName,
                   news.entrypoints,
                   Object.keys(parentExports ?? {}),
+                  news.exports,
                 )),
               }),
               annotations:
@@ -3407,7 +3408,12 @@ export const LiveWorkerProvider = () =>
             limits: news.limits,
             placement: news.placement,
             exports: nonEmptyExports(
-              yield* workerEntrypointExports(parentName, news.entrypoints, classNames),
+              yield* workerEntrypointExports(
+                parentName,
+                news.entrypoints,
+                classNames,
+                news.exports,
+              ),
             ),
             env: bindingsToPreviewEnv(metadataBindings),
           },
@@ -4013,7 +4019,7 @@ export const LiveWorkerProvider = () =>
         // (adopted classes Alchemy never bound included — an undeclared
         // namespace is rejected, never silently deleted), then this deploy's
         // creates, renames, deletes and incoming transfers are applied on top.
-        const exportsMap = buildDurableObjectExports({
+        const durableObjectExports = buildDurableObjectExports({
           scriptName: name,
           observedNamespaces,
           hostedClasses: currentDoBindings.map((binding) => binding.className),
@@ -4026,10 +4032,15 @@ export const LiveWorkerProvider = () =>
           deletedClasses,
           transferredClasses,
         });
-        Object.assign(
-          exportsMap,
-          yield* workerEntrypointExports(name, news.entrypoints, Object.keys(exportsMap)),
-        );
+        const exportsMap = {
+          ...durableObjectExports,
+          ...(yield* workerEntrypointExports(
+            name,
+            news.entrypoints,
+            Object.keys(durableObjectExports),
+            news.exports,
+          )),
+        };
         // Cloudflare rejects the whole upload over the limit, so fail before
         // anything is uploaded (#2976).
         const exportCount = Object.keys(exportsMap).length;
@@ -5333,7 +5344,16 @@ export const LiveWorkerProvider = () =>
             });
             const compatibility = getCompatibility(news);
             const mainModule = "main.js";
-            const placeholderScript = makePlaceholderScript(doClasses);
+            const namedEntrypoints = yield* workerEntrypointExports(
+              name,
+              undefined,
+              Object.keys(doExports),
+              news.exports,
+            );
+            const placeholderScript = makePlaceholderScript(
+              doClasses,
+              Object.keys(namedEntrypoints),
+            );
             placeholder = yield* putWorkerScript({
               accountId,
               scriptName: name,
@@ -5354,7 +5374,7 @@ export const LiveWorkerProvider = () =>
                 compatibilityDate: compatibility.date,
                 compatibilityFlags: compatibility.flags,
                 containers,
-                exports: nonEmptyExports(doExports),
+                exports: nonEmptyExports({ ...doExports, ...namedEntrypoints }),
                 observability: yield* resolveObservability(news, bindings),
                 tags,
               },
@@ -6435,28 +6455,33 @@ const groupRetiring = (retiring: ReadonlyArray<RetiringClass>) => {
 };
 
 /**
- * The `{ type: "worker", cache }` export entries for a Worker's configured
- * entrypoints. Fails when a name is also a Durable Object class: one export
- * name has exactly one type.
+ * Upload metadata for Effect entrypoints and configured entrypoint settings.
+ * A name shared with a Durable Object is invalid because the module has
+ * only one export of that name.
  *
  * @internal
  */
-const workerEntrypointExports = (
+export const workerEntrypointExports = (
   scriptName: string,
   entrypoints: WorkerProps["entrypoints"],
   durableObjectClasses: Iterable<string>,
+  declaredExports: WorkerProps["exports"],
 ) =>
   Effect.gen(function* () {
     const reserved = new Set(durableObjectClasses);
-    const exports: Record<string, workers.PutScriptMetadataExport> = {};
-    for (const [name, settings] of Object.entries(entrypoints ?? {})) {
+    const exports: Record<string, workers.PutScriptMetadataExport> = Object.create(null);
+    const names = new Set(Object.keys(entrypoints ?? {}));
+    for (const [name, entry] of Object.entries(declaredExports ?? {})) {
+      if (entry.kind === "entrypoint") names.add(name);
+    }
+    for (const name of names) {
       if (reserved.has(name)) {
         return yield* new InvalidWorkerEntrypoints({
           scriptName,
-          reason: `worker "${scriptName}" configures entrypoint "${name}", but "${name}" is a Durable Object export of this Worker. Entrypoint settings apply to WorkerEntrypoint exports and the default export only.`,
+          reason: `worker "${scriptName}" declares or configures entrypoint "${name}", but "${name}" is a Durable Object export of this Worker. Entrypoint settings apply to WorkerEntrypoint exports and the default export only.`,
         });
       }
-      exports[name] = { type: "worker", cache: settings.cache };
+      exports[name] = { type: "worker", cache: entrypoints?.[name]?.cache };
     }
     return exports;
   });
@@ -6615,9 +6640,15 @@ function bumpMigrationTagVersion(oldTag: string | undefined): string | undefined
  * technique `DurableObjectBridge` uses) so that every RPC method name
  * resolves to the reset.
  */
-const makePlaceholderScript = (doClasses: readonly string[]) => {
+const makePlaceholderScript = (doClasses: readonly string[], entrypoints: readonly string[]) => {
   const worker = `export default { fetch() { return new Response("Alchemy worker is being deployed...", { status: 503, headers: { "Cache-Control": "no-store" } }) } };\n`;
-  if (doClasses.length === 0) return worker;
+  const named =
+    entrypoints.length === 0
+      ? ""
+      : `import { WorkerEntrypoint } from "cloudflare:workers";
+${entrypoints.map((name, index) => `class Entrypoint${index} extends WorkerEntrypoint {}\nexport { Entrypoint${index} as ${JSON.stringify(name)} };`).join("\n")}
+`;
+  if (doClasses.length === 0) return worker + named;
   return `import { DurableObject } from "cloudflare:workers";
 
 const alchemyResetReason = ${JSON.stringify(placeholderResetReason)};
@@ -6635,7 +6666,7 @@ class AlchemyPlaceholderDurableObject extends DurableObject {
   alarm() { this.ctx.abort(alchemyResetReason); }
 }
 
-${worker}${doClasses.map((className, i) => `const Placeholder${i} = class extends AlchemyPlaceholderDurableObject {};\nexport { Placeholder${i} as ${JSON.stringify(className)} };`).join("\n")}
+${worker}${named}${doClasses.map((className, i) => `const Placeholder${i} = class extends AlchemyPlaceholderDurableObject {};\nexport { Placeholder${i} as ${JSON.stringify(className)} };`).join("\n")}
 `;
 };
 

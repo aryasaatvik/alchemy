@@ -217,7 +217,12 @@ const program = Effect.scoped(
                 access: devAccess,
               },
               context: runtimeContext,
-              entrypoints: selfEntrypoints,
+              entrypoints: [
+                ...selfEntrypoints,
+                ...(config.effectEntry?.exports ?? []).flatMap(({ kind, name }) =>
+                  kind === "entrypoint" ? [name] : [],
+                ),
+              ],
             },
             { host: viteHost, port: vitePort, strictPort: false },
             viteMode,

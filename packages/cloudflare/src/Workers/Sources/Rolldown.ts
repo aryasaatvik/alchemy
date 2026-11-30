@@ -201,12 +201,28 @@ export const WorkerBundle = Shared.makeWorkerBundle<WorkerBundleOptions, Additio
   mapError: withRulesHint,
 });
 
+const reservedClassNames = new Set(
+  (
+    "arguments await break case catch class const continue debugger default delete do else enum eval " +
+    "export extends false finally for function if implements import in instanceof interface let " +
+    "new null package private protected public return static super switch this throw true try " +
+    "typeof var void while with yield " +
+    "Effect env DurableObject WorkerEntrypoint WorkflowEntrypoint makeDurableObjectBridge " +
+    "makeWorkerBridge makeWorkflowBridge withSqlMigrations makeEntrypointLayer entrypoint framework " +
+    "entryWrapperModule wrap meta withRpcProxy withRpcPrototype DurableObjectBridge WorkflowBridgeFn " +
+    "Object Reflect Symbol Proxy TypeError"
+  ).split(" "),
+);
+
 /**
  * Export a bridge class under `name`. A name that isn't an identifier, like
  * `Billing.Account`, is exported by alias.
  */
 const exportClass = (name: string, base: string, local: string, vitest = false) => {
-  const identifier = /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name);
+  const identifier =
+    /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name) &&
+    !reservedClassNames.has(name) &&
+    !/^(WorkerEntrypoint|DurableObject|Workflow)Class\d+$/.test(name);
   if (vitest) {
     return identifier
       ? `export const ${name} = withRpcPrototype(${base});`
@@ -240,7 +256,7 @@ const vitestRpcPrototype = `const withRpcPrototype = (Bridge) => {
 
 /** The code generator needs names and migration data, not runtime closures. */
 export type EffectEntryExport = { readonly name: string } & (
-  | { readonly kind: "durableObject" | "workflow" }
+  | { readonly kind: "durableObject" | "entrypoint" | "workflow" }
   | { readonly kind: "sqlMigrations"; readonly snapshot: SqlMigrationSnapshot }
 );
 
@@ -249,7 +265,7 @@ export const describeEffectExports = (
 ): EffectEntryExport[] => {
   const description: EffectEntryExport[] = [];
   for (const [name, entry] of Object.entries(exports)) {
-    if (isDurableObjectExport(entry) || isWorkflowExport(entry)) {
+    if (entry.kind === "entrypoint" || isDurableObjectExport(entry) || isWorkflowExport(entry)) {
       description.push({ name, kind: entry.kind });
     } else if (entry.kind === "sqlMigrations") {
       description.push({ name, kind: entry.kind, snapshot: entry.snapshot });
@@ -270,11 +286,14 @@ export const makeEffectVirtualEntry = (
   const vite = options && "framework" in options ? options : undefined;
   const vitest = options !== undefined && "vitest" in options;
   const doClasses: string[] = [];
+  const entrypoints: string[] = [];
   const wfClasses: string[] = [];
   const migrations: Record<string, SqlMigrationSnapshot> = {};
   for (const entry of exports) {
     if (entry.kind === "durableObject") {
       doClasses.push(entry.name);
+    } else if (entry.kind === "entrypoint") {
+      entrypoints.push(entry.name);
     } else if (entry.kind === "workflow") {
       wfClasses.push(entry.name);
     } else if (entry.kind === "sqlMigrations") {
@@ -343,8 +362,17 @@ ${
     vitest ? `withRpcPrototype(${worker})` : vite === undefined ? worker : `withRpcProxy(${worker})`
   };
 
-// export class proxy stubs for Durable Objects and Workflows
+// Export bridges for named entrypoints, Durable Objects and Workflows.
 ${[
+  ...entrypoints.map((name, i) => {
+    const base = `makeWorkerBridge(WorkerEntrypoint, meta, ${JSON.stringify(name)})`;
+    return exportClass(
+      name,
+      vite === undefined ? base : `withRpcProxy(${base})`,
+      `WorkerEntrypointClass${i}`,
+      vitest,
+    );
+  }),
   ...(hasDoClasses
     ? [
         "const DurableObjectBridge = makeDurableObjectBridge(DurableObject, meta);",
