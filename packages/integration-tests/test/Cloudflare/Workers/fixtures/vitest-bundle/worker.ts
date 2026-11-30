@@ -1,32 +1,8 @@
 import * as Cloudflare from "@alchemy.run/cloudflare";
-import type { RuntimeContext } from "alchemy";
 import * as Effect from "effect/Effect";
 import { HttpServerRequest } from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
-
-class Receipt extends Cloudflare.DurableObject<
-  Receipt,
-  { read: () => Effect.Effect<string, never, RuntimeContext> }
->()("Receipt", { className: "ReceiptClass" }) {}
-
-const ReceiptLive = Receipt.make(
-  Effect.gen(function* () {
-    const migrations = yield* Cloudflare.SqlMigrations(
-      "./test/Cloudflare/Workers/fixtures/vitest-bundle/migrations",
-    );
-    return Effect.gen(function* () {
-      const state = yield* Cloudflare.DurableObjectState;
-      yield* migrations.apply().pipe(Effect.orDie);
-      return {
-        read: () =>
-          state.storage.sql.exec<{ value: string }>("SELECT value FROM receipts").pipe(
-            Effect.flatMap((cursor) => cursor.one()),
-            Effect.map(({ value }) => value),
-          ),
-      };
-    });
-  }),
-);
+import { Receipt, ReceiptLive } from "./receipt";
 
 class Greeting extends Cloudflare.Workflow<Greeting>()(
   "Greeting",
