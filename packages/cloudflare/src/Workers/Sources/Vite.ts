@@ -20,10 +20,16 @@ import type * as vite from "vite";
 import { activateVitePluginOptions } from "../../VitePlugin/ActiveOptions.ts";
 import { readAssets } from "../Assets.ts";
 import { resolveBuildEnv } from "../BuildEnv.ts";
-import type { SourceDevHandle, SourceProvider } from "../Source.ts";
+import type { SourceContext, SourceDevHandle, SourceProvider } from "../Source.ts";
 import { runViteBuildChild } from "../ViteChild.ts";
 import { resolveViteMain } from "../ViteMain.ts";
 import type { ViteOptions } from "../Worker.ts";
+import {
+  describeViteEffectEntry,
+  VITE_EFFECT_ENTRY,
+  viteEffectEntryPlugin,
+  type ViteEffectEntry,
+} from "./ViteEffectEntry.ts";
 
 /**
  * Route Vite's logger into log records through the services of the Effect
@@ -156,6 +162,7 @@ export const viteBuild = (
   pluginOptions: CloudflareVitePluginOptions,
   fqn: string,
   mode?: string,
+  effectEntry?: ViteEffectEntry,
 ) =>
   Effect.gen(function* () {
     const logResourceOutput = makeResourceLogger(fqn);
@@ -168,6 +175,7 @@ export const viteBuild = (
         // `getDefine`); the rest may hold non-serializable values.
         env: Object.fromEntries(Object.entries(env).filter(([key]) => key.startsWith("VITE_"))),
         main: pluginOptions.main,
+        ...(effectEntry && { effectEntry }),
         prerenderWorker: pluginOptions.prerenderWorker,
         compatibilityDate: pluginOptions.compatibilityDate,
         compatibilityFlags: pluginOptions.compatibilityFlags,
@@ -195,6 +203,7 @@ export const viteBuildInProcess = (
   env: Record<string, unknown>,
   pluginOptions: CloudflareVitePluginOptions,
   mode?: string,
+  effectEntry?: ViteEffectEntry,
 ) =>
   Effect.gen(function* () {
     const outputPlugin = yield* viteBuildOutputPlugin({
@@ -204,7 +213,9 @@ export const viteBuildInProcess = (
     const context = yield* Effect.context<never>();
     yield* Effect.promise(async () => {
       const vite = await loadVite(rootDir);
-      const deactivate = activateVitePluginOptions(pluginOptions);
+      const options =
+        effectEntry === undefined ? pluginOptions : { ...pluginOptions, main: VITE_EFFECT_ENTRY };
+      const deactivate = activateVitePluginOptions(options);
       const previous = process.env[ALCHEMY_CLOUDFLARE_VITE_INJECTED];
       try {
         let builder: vite.ViteBuilder;
@@ -216,7 +227,13 @@ export const viteBuildInProcess = (
               root: rootDir,
               mode,
               define: getDefine(env),
-              plugins: [cloudflare(pluginOptions), outputPlugin.plugin],
+              plugins: [
+                ...(effectEntry
+                  ? [viteEffectEntryPlugin(effectEntry, options.viteEnvironments)]
+                  : []),
+                cloudflare(options),
+                outputPlugin.plugin,
+              ],
               customLogger: makeViteLogger(context),
               // Disables the NATIVE rolldown progress reporter ("transforming…",
               // "rendering chunks…", "computing gzip size…"): it prints from
@@ -355,116 +372,128 @@ const hashViteSourceInput = Effect.fn(function* <E, R>(
  * imports it, so its ~0.5s module cost is only paid for vite-based
  * workers.
  */
-export const makeViteSource = (vite: ViteOptions): SourceProvider => ({
-  ownsAssets: true,
-  build: Effect.fn(function* (ctx) {
-    const path = yield* Path.Path;
-    const env = yield* resolveBuildEnv(ctx.env, ctx.selfUrl);
-    const root = path.resolve(initialCwd, vite.rootDir ?? ".");
-    const { clientDirectory, base, serverBundle, externalWorkspaces } = yield* viteBuild(
-      vite.rootDir,
-      env,
-      {
-        // A relative `vite.main` is documented to resolve from the Vite
-        // root. The rolldown plugin resolves the worker entry with no
-        // importer (i.e. against `process.cwd()`), which breaks when the
-        // deploy runs from a different directory (e.g. a monorepo infra
-        // package) — absolutize before handing it over (#796).
-        // A package export or virtual module (`vike:server`) goes to Vite
-        // as is.
-        main: vite.main ? yield* resolveViteMain(root, vite.main) : undefined,
-        prerenderWorker: vite.prerenderWorker
-          ? {
-              ...vite.prerenderWorker,
-              main: yield* resolveViteMain(root, vite.prerenderWorker.main),
-            }
-          : undefined,
-        compatibilityDate: ctx.compatibility.date,
-        compatibilityFlags: ctx.compatibility.flags,
-        viteEnvironments: vite.viteEnvironments,
-      },
-      ctx.fqn,
-      vite.mode,
-    );
-    const declaredAssets = ctx.assets && typeof ctx.assets !== "string" ? ctx.assets : undefined;
-    const [assets, bundle, input] = yield* Effect.all(
-      [
-        clientDirectory
-          ? readAssets({
-              ...declaredAssets,
-              // `clientDirectory` from the build child is absolute; the
-              // rootDir only matters as a legacy fallback.
-              directory: path.resolve(initialCwd, vite.rootDir ?? ".", clientDirectory),
-              // The resolved Vite `base` is what rewrote the URLs in the
-              // emitted HTML, so it is the only prefix the manifest can
-              // agree with.
-              base,
-            })
-          : Effect.undefined,
-        serverBundle,
-        hashViteSourceInput(vite, externalWorkspaces),
-      ],
-      { concurrency: "unbounded" },
-    );
-    if (!assets && !bundle) {
-      return yield* Effect.die(new Error("Vite build produced neither assets nor server output"));
-    }
-    return {
-      bundle,
-      assets,
-      hash: {
-        bundle: bundle?.hash,
-        assets: assets?.hash,
-        input: input.hash,
-        additionalWorkspaces: input.workspaces,
-      },
-    };
-  }),
-  hash: Effect.fn(function* (_ctx, previous) {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const root = path.resolve(initialCwd, vite.rootDir ?? ".");
-    // A workspace the previous build recorded can be gone by now: its
-    // package was deleted, or `rootDir` moved and the stored relative
-    // path resolves nowhere (#2606). Leave it out, as the next build
-    // would. The input hash then differs from state, so the Worker
-    // rebuilds and records a fresh workspace set.
-    const previousWorkspaces = yield* Effect.filter(
-      previous?.additionalWorkspaces ?? [],
-      (cwd) => fs.exists(path.resolve(root, cwd)),
-      { concurrency: "unbounded" },
-    );
-    const { hash, workspaces } = yield* hashViteSourceInput(
-      vite,
-      Effect.succeed(previousWorkspaces),
-    );
-    return { input: hash, additionalWorkspaces: workspaces };
-  }),
-  dev: Effect.fn(function* (ctx) {
-    const devServer = yield* viteDev(
-      vite.rootDir,
-      ctx.env ?? {},
-      {
-        main: vite.main,
-        compatibilityDate: ctx.compatibility.date,
-        compatibilityFlags: ctx.compatibility.flags,
-        viteEnvironments: vite.viteEnvironments,
-        worker: {
-          name: ctx.workerName,
-          bindings: ctx.worker.bindings,
-          durableObjectNamespaces: ctx.worker.durableObjectNamespaces,
-          hyperdrives: ctx.worker.hyperdrives,
-          queueConsumers: yield* ctx.worker.queueConsumers,
-          assets: ctx.worker.assets,
+export const makeViteSource = (vite: ViteOptions, main?: string | null): SourceProvider => {
+  const describeEntry = (ctx: SourceContext) =>
+    describeViteEffectEntry(main, ctx.entry, ctx.stack, vite.serverEntry);
+  const hashInput = (ctx: SourceContext, root: string, input: string) => {
+    const entry = describeEntry(ctx);
+    return entry === undefined
+      ? Effect.succeed(input)
+      : sha256Object([input, { ...entry, mainPath: nodePath.relative(root, entry.mainPath) }]);
+  };
+  return {
+    ownsAssets: true,
+    build: Effect.fn(function* (ctx) {
+      const path = yield* Path.Path;
+      const env = yield* resolveBuildEnv(ctx.env, ctx.selfUrl);
+      const root = path.resolve(initialCwd, vite.rootDir ?? ".");
+      const { clientDirectory, base, serverBundle, externalWorkspaces } = yield* viteBuild(
+        vite.rootDir,
+        env,
+        {
+          // A relative `vite.main` is documented to resolve from the Vite
+          // root. The rolldown plugin resolves the worker entry with no
+          // importer (i.e. against `process.cwd()`), which breaks when the
+          // deploy runs from a different directory (e.g. a monorepo infra
+          // package) — absolutize before handing it over (#796).
+          // A package export or virtual module (`vike:server`) goes to Vite
+          // as is.
+          main: vite.main ? yield* resolveViteMain(root, vite.main) : undefined,
+          prerenderWorker: vite.prerenderWorker
+            ? {
+                ...vite.prerenderWorker,
+                main: yield* resolveViteMain(root, vite.prerenderWorker.main),
+              }
+            : undefined,
+          compatibilityDate: ctx.compatibility.date,
+          compatibilityFlags: ctx.compatibility.flags,
+          viteEnvironments: vite.viteEnvironments,
         },
-        context: ctx.runtimeContext,
-      },
-      { port: 0 },
-      vite.mode,
-    );
-    return {
-      mode: "server",
-      url: new URL(devServer.resolvedUrls!.local[0]),
-    } satisfies SourceDevHandle;
-  }),
-});
+        ctx.fqn,
+        vite.mode,
+        describeEntry(ctx),
+      );
+      const declaredAssets = ctx.assets && typeof ctx.assets !== "string" ? ctx.assets : undefined;
+      const [assets, bundle, input] = yield* Effect.all(
+        [
+          clientDirectory
+            ? readAssets({
+                ...declaredAssets,
+                // `clientDirectory` from the build child is absolute; the
+                // rootDir only matters as a legacy fallback.
+                directory: path.resolve(initialCwd, vite.rootDir ?? ".", clientDirectory),
+                // The resolved Vite `base` is what rewrote the URLs in the
+                // emitted HTML, so it is the only prefix the manifest can
+                // agree with.
+                base,
+              })
+            : Effect.undefined,
+          serverBundle,
+          hashViteInput(vite.rootDir, vite.memo, externalWorkspaces),
+        ],
+        { concurrency: "unbounded" },
+      );
+      if (!assets && !bundle) {
+        return yield* Effect.die(new Error("Vite build produced neither assets nor server output"));
+      }
+      return {
+        bundle,
+        assets,
+        hash: {
+          bundle: bundle?.hash,
+          assets: assets?.hash,
+          input: yield* hashInput(ctx, root, input.hash),
+          additionalWorkspaces: input.workspaces,
+        },
+      };
+    }),
+    hash: Effect.fn(function* (ctx, previous) {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = path.resolve(initialCwd, vite.rootDir ?? ".");
+      // A workspace the previous build recorded can be gone by now: its
+      // package was deleted, or `rootDir` moved and the stored relative
+      // path resolves nowhere (#2606). Leave it out, as the next build
+      // would. The input hash then differs from state, so the Worker
+      // rebuilds and records a fresh workspace set.
+      const previousWorkspaces = yield* Effect.filter(
+        previous?.additionalWorkspaces ?? [],
+        (cwd) => fs.exists(path.resolve(root, cwd)),
+        { concurrency: "unbounded" },
+      );
+      const { hash, workspaces } = yield* hashViteInput(
+        vite.rootDir,
+        vite.memo,
+        Effect.succeed(previousWorkspaces),
+      );
+      return { input: yield* hashInput(ctx, root, hash), additionalWorkspaces: workspaces };
+    }),
+    dev: Effect.fn(function* (ctx) {
+      const devServer = yield* viteDev(
+        vite.rootDir,
+        ctx.env ?? {},
+        {
+          main: vite.main,
+          compatibilityDate: ctx.compatibility.date,
+          compatibilityFlags: ctx.compatibility.flags,
+          viteEnvironments: vite.viteEnvironments,
+          worker: {
+            name: ctx.workerName,
+            bindings: ctx.worker.bindings,
+            durableObjectNamespaces: ctx.worker.durableObjectNamespaces,
+            hyperdrives: ctx.worker.hyperdrives,
+            queueConsumers: yield* ctx.worker.queueConsumers,
+            assets: ctx.worker.assets,
+          },
+          context: ctx.runtimeContext,
+        },
+        { port: 0 },
+        vite.mode,
+      );
+      return {
+        mode: "server",
+        url: new URL(devServer.resolvedUrls!.local[0]),
+      } satisfies SourceDevHandle;
+    }),
+  };
+};

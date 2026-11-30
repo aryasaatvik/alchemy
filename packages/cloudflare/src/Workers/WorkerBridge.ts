@@ -1,3 +1,4 @@
+import type * as cf from "@cloudflare/workers-types";
 import { RuntimeContext } from "alchemy/RuntimeContext";
 import {
   getWorkerExport as getSharedWorkerExport,
@@ -13,6 +14,7 @@ import type { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { runtimeIdentityLayer } from "../CloudflareEnvironmentService.ts";
+import { Framework } from "../Website/Framework.ts";
 import {
   ExportedHandlerMethods,
   WorkerExecutionContext,
@@ -41,17 +43,73 @@ const buildOptions: SharedBuildOptions = {
     ),
 };
 
+interface FrameworkHandler {
+  readonly fetch?: (
+    request: Request,
+    env: Record<string, unknown>,
+    ctx: cf.ExecutionContext,
+  ) => Response | Promise<Response>;
+}
+
+const frameworkFetch = (
+  framework: FrameworkHandler,
+  request: Request,
+  env: Record<string, unknown>,
+  ctx: cf.ExecutionContext,
+) =>
+  Effect.promise(async () => {
+    if (framework.fetch !== undefined) return framework.fetch(request, env, ctx);
+    const assets = env.ASSETS;
+    if (
+      typeof assets === "object" &&
+      assets !== null &&
+      "fetch" in assets &&
+      typeof assets.fetch === "function"
+    ) {
+      return assets.fetch(request);
+    }
+    return new Response("Not Found", { status: 404 });
+  });
+
 /**
  * Makes the WorkerEntrypoint class and bridges to Effect fetch and RPC calls.
  */
 export const makeWorkerBridge = (
   Base: typeof WorkerEntrypoint | typeof DurableObject,
-  { stack, entrypoint }: { stack: { name: string; stage: string }; entrypoint: any },
+  {
+    stack,
+    entrypoint,
+    framework,
+  }: { stack: { name: string; stage: string }; entrypoint: any; framework?: FrameworkHandler },
 ) =>
   makeWorkerdWorkerBridge<WorkerRuntimeContext>(Base, {
     entrypoint,
     stack,
-    buildOptions,
+    buildOptions:
+      framework === undefined
+        ? buildOptions
+        : {
+            ...buildOptions,
+            extra: (env) =>
+              Layer.merge(
+                buildOptions.extra!(env),
+                Layer.succeed(Framework, {
+                  fetch: (request) =>
+                    WorkerExecutionContext.pipe(
+                      Effect.flatMap((ctx) => frameworkFetch(framework, request, env, ctx.raw)),
+                    ),
+                }),
+              ),
+          },
+    ...(framework === undefined
+      ? {}
+      : {
+          fetchFallback: (
+            request: Request,
+            env: Record<string, unknown>,
+            ctx: cf.ExecutionContext,
+          ) => frameworkFetch(framework, request, env, ctx),
+        }),
     handlers: ExportedHandlerMethods,
     services: (ctx, env, built) =>
       Layer.mergeAll(

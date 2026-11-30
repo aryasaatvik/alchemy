@@ -44,6 +44,7 @@ const program = Effect.gen(function* () {
       viteEnvironments: config.viteEnvironments,
     },
     config.mode,
+    config.effectEntry,
   );
   const [bundle, workspaces] = yield* Effect.all([serverBundle, externalWorkspaces]);
   const result: ViteBuildChildResult = {
