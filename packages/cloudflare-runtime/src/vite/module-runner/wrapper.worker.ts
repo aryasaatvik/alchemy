@@ -421,6 +421,12 @@ function getRpcProperty(
       );
     }
 
+    // The generated Alchemy Vite entry opts in for Effect bridges, whose RPC
+    // methods are provided by a Proxy rather than materialized on the prototype.
+    if (Reflect.get(ctor, Symbol.for("alchemy.workerd.rpcProxy")) === true) {
+      return Reflect.get(instance, key);
+    }
+
     throw new TypeError(`The RPC receiver does not implement "${key}".`);
   }
 

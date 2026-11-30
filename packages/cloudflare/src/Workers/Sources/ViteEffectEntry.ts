@@ -67,12 +67,11 @@ export const viteEffectEntryPlugin = (
       if (workers.has(name)) {
         return {
           define: { "globalThis.__ALCHEMY_RUNTIME__": "true" },
-          // A virtual entry is invisible to Vite's dependency scanner. Keep
-          // the Effect graph in the module runner so it loads once without
-          // triggering a new dependency optimization during the first event.
+          // Vite cannot scan a virtual entry. Crawl the implementation
+          // directly so the first event does not trigger dependency reloads.
           ...(command === "serve" && {
             optimizeDeps: {
-              exclude: ["effect", "alchemy", "@alchemy.run/cloudflare", "@effect/platform-node"],
+              ...(name === entryEnvironment && { entries: [entry.mainPath] }),
             },
           }),
         };

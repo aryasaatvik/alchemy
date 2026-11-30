@@ -236,7 +236,14 @@ const meta = {${
   },
 };
 
-export default makeWorkerBridge(WorkerEntrypoint, meta);
+${
+  vite === undefined
+    ? ""
+    : `const withRpcProxy = (bridge) =>
+  Object.defineProperty(bridge, Symbol.for("alchemy.workerd.rpcProxy"), { value: true });
+
+`
+}export default ${vite === undefined ? "makeWorkerBridge(WorkerEntrypoint, meta)" : "withRpcProxy(makeWorkerBridge(WorkerEntrypoint, meta))"};
 
 // export class proxy stubs for Durable Objects and Workflows
 ${[
@@ -244,7 +251,13 @@ ${[
     ? [
         "const DurableObjectBridge = makeDurableObjectBridge(DurableObject, meta);",
         ...doClasses.map((id, i) =>
-          exportClass(id, `DurableObjectBridge(${JSON.stringify(id)})`, `DurableObjectClass${i}`),
+          exportClass(
+            id,
+            vite === undefined
+              ? `DurableObjectBridge(${JSON.stringify(id)})`
+              : `withRpcProxy(DurableObjectBridge(${JSON.stringify(id)}))`,
+            `DurableObjectClass${i}`,
+          ),
         ),
       ]
     : []),
