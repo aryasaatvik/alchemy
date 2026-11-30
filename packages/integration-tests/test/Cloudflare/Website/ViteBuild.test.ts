@@ -8,7 +8,9 @@ import * as Test from "@alchemy.run/test/Alchemy";
 import * as Stack from "alchemy/Stack";
 import { Stage } from "alchemy/Stage";
 import { inMemoryState } from "alchemy/State";
+import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import { MinimumLogLevel } from "effect/References";
 import * as pathe from "pathe";
@@ -55,7 +57,133 @@ const expectText = (url: string, expected: string, status = 200) =>
       : `${res.status} ${JSON.stringify(res.body.slice(0, 300))}, expected ${JSON.stringify(expected)}`,
   );
 
+const buildEffectEntry = Effect.fn(function* (
+  input: string | Record<string, string>,
+  options?: { post?: boolean; serverEntry?: string },
+) {
+  const fs = yield* FileSystem.FileSystem;
+  yield* fs.makeDirectory(tempRoot, { recursive: true });
+  const root = yield* fs.makeTempDirectoryScoped({
+    directory: tempRoot,
+    prefix: "vite-effect-input-",
+  });
+  yield* fs.writeFileString(pathe.join(root, "package.json"), '{"type":"module"}');
+  const mainPath = pathe.join(root, "worker.ts");
+  yield* fs.writeFileString(mainPath, "export default {}");
+  yield* fs.makeDirectory(pathe.join(root, "src"));
+  yield* fs.writeFileString(
+    pathe.join(root, "src/server.ts"),
+    'export default { fetch() { return new Response("extensionless-server-marker"); } };',
+  );
+  yield* fs.writeFileString(
+    pathe.join(root, "vite.config.ts"),
+    `
+    export default {
+      plugins: [{
+        name: "fixture:framework",
+        ${options?.post ? 'enforce: "post",' : ""}
+        config: () => ({
+          environments: { ssr: { build: { rolldownOptions: { input: ${JSON.stringify(input)} } } } },
+        }),
+        resolveId(id) {
+          if (id === "virtual:framework" || id === "virtual:auxiliary") return "\0" + id;
+        },
+        load(id) {
+          if (id === "\0virtual:framework") {
+            return 'export default { fetch() { return new Response("framework-index-marker"); } };';
+          }
+          if (id === "\0virtual:auxiliary") return "export default {}";
+        },
+      }],
+    };
+  `,
+  );
+  const output = yield* viteBuild(
+    root,
+    {},
+    { compatibilityDate: "2026-11-01", compatibilityFlags: ["nodejs_compat"] },
+    "ViteEffectEntrySelection",
+    {
+      mainPath,
+      exports: [],
+      stack: { name: "ViteEffectEntrySelection", stage: "test" },
+      serverEntry: options?.serverEntry,
+    },
+  );
+  const bundle = yield* output.serverBundle;
+  if (bundle === undefined) return yield* Effect.die("Expected a Worker bundle");
+  const { content } = bundle.files[0];
+  return typeof content === "string" ? content : new TextDecoder().decode(content);
+});
+
+const localWebsite = {
+  tags: ["provider:cloudflare", "provider:cloudflare:website", "local"],
+} as const;
+
 describe("Website.Vite build output", () => {
+  devTest(
+    "Vite Effect entry prefers the framework index over an auxiliary entry",
+    Effect.gen(function* () {
+      const code = yield* buildEffectEntry({
+        auxiliary: "virtual:auxiliary",
+        index: "virtual:framework",
+      });
+      expect(code).toContain("framework-index-marker");
+
+      // Both keys resolve to the same entry, so no override is needed.
+      yield* buildEffectEntry({
+        framework: "virtual:framework",
+        alias: "virtual:framework",
+      });
+    }),
+    localWebsite,
+  );
+
+  devTest(
+    "Vite Effect entry rejects ambiguous framework inputs and accepts an extensionless override",
+    Effect.gen(function* () {
+      const input = { auxiliary: "virtual:auxiliary", framework: "virtual:framework" };
+      const exit = yield* Effect.exit(buildEffectEntry(input));
+      expect(Exit.isFailure(exit) && String(Cause.squash(exit.cause))).toContain(
+        "Set serverEntry to select the framework handler",
+      );
+      const code = yield* buildEffectEntry(input, { serverEntry: "src/server" });
+      expect(code).toContain("extensionless-server-marker");
+    }),
+    localWebsite,
+  );
+
+  devTest(
+    "Vite Effect entry rejects a framework plugin that replaces the Worker input in a post config hook",
+    Effect.gen(function* () {
+      const exit = yield* Effect.exit(buildEffectEntry("virtual:framework", { post: true }));
+      expect(Exit.isFailure(exit) && String(Cause.squash(exit.cause))).toContain(
+        "A Vite hook replaced the Worker input",
+      );
+    }),
+    localWebsite,
+  );
+
+  devTest(
+    "Website.Vite rejects script and source alongside an Effect implementation",
+    Effect.sync(() => {
+      const withScript = { main: import.meta.url, script: "export default {}" };
+      const withSource = {
+        main: import.meta.url,
+        source: { provider: "./source.ts", devMode: "server" as const },
+      };
+      expect(() =>
+        // @ts-expect-error JavaScript callers are checked at construction too.
+        Cloudflare.Website.Vite("Script", withScript, Effect.void),
+      ).toThrow("cannot combine an Effect implementation with script or source");
+      expect(() =>
+        // @ts-expect-error The class overload rejects a source descriptor as well.
+        Cloudflare.Website.Vite<unknown>()("Source", withSource, Effect.void),
+      ).toThrow("cannot combine an Effect implementation with script or source");
+    }),
+    localWebsite,
+  );
+
   devTest(
     "Vite build child bundles the Effect Worker, Durable Object, and Workflow",
     Effect.gen(function* () {

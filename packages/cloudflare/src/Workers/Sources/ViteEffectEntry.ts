@@ -1,6 +1,6 @@
-import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { workerEntryId } from "@alchemy.run/cloudflare-runtime/rolldown/plugins";
 import type { CloudflareVitePluginOptions } from "@alchemy.run/cloudflare-runtime/vite";
 import { initialCwd } from "alchemy/Util/Node";
 import type * as vite from "vite";
@@ -36,6 +36,24 @@ export const describeViteEffectEntry = (
   };
 };
 
+const getEntryInput = (build: vite.BuildEnvironmentOptions | undefined) =>
+  build?.rolldownOptions?.input ?? build?.rollupOptions?.input;
+
+const selectFrameworkEntry = (
+  input: vite.Rolldown.InputOption | undefined,
+  environment: string,
+) => {
+  if (typeof input === "string" || input === undefined) return input;
+  if (!Array.isArray(input) && Object.hasOwn(input, "index")) return input.index;
+  const entries = [...new Set(Object.values(input))];
+  if (entries.length > 1) {
+    throw new Error(
+      `Website.Vite found multiple server entries in Vite environment "${environment}". Set serverEntry to select the framework handler.`,
+    );
+  }
+  return entries[0];
+};
+
 /** Added before the Cloudflare options plugin so it sees the framework's input. */
 export const viteEffectEntryPlugin = (
   entry: ViteEffectEntry,
@@ -50,22 +68,28 @@ export const viteEffectEntryPlugin = (
     name: "alchemy:vite-effect-entry",
     config(config) {
       root = path.resolve(config.root ?? ".");
-      const build = config.environments?.[entryEnvironment]?.build;
-      const input = build?.rolldownOptions?.input ?? build?.rollupOptions?.input;
-      // Match the Cloudflare options plugin's environment input and path
-      // conventions. Vite runs config-file plugins before inline plugins in
-      // each enforce group, so TanStack has already set its virtual input.
-      const first = typeof input === "string" ? input : Object.values(input ?? {})[0];
-      const specifier = entry.serverEntry ?? first;
-      if (specifier === undefined || specifier.includes(VITE_EFFECT_ENTRY)) {
-        framework = undefined;
-      } else {
-        const absolute = path.resolve(root, specifier);
-        framework =
-          specifier.startsWith("./") || specifier.startsWith("../") || existsSync(absolute)
-            ? absolute
-            : specifier;
-      }
+      const input = getEntryInput(config.environments?.[entryEnvironment]?.build);
+      const serverEntry = entry.serverEntry ?? selectFrameworkEntry(input, entryEnvironment);
+      framework =
+        serverEntry === VITE_EFFECT_ENTRY || serverEntry === workerEntryId(VITE_EFFECT_ENTRY)
+          ? undefined
+          : serverEntry;
+    },
+    configResolved: {
+      // Check before the Cloudflare options plugin repairs name collisions.
+      // A late framework hook can replace its input after we captured it.
+      order: "pre",
+      handler(config) {
+        if (config.command !== "build") return;
+        const input = getEntryInput(config.environments[entryEnvironment]?.build);
+        const main =
+          typeof input === "string" ? input : Array.isArray(input) ? input[0] : input?.index;
+        if (main !== workerEntryId(VITE_EFFECT_ENTRY)) {
+          throw new Error(
+            `Website.Vite expected its Effect Worker entry in Vite environment "${entryEnvironment}". A Vite hook replaced the Worker input. Configure the framework input before the Cloudflare options plugin, or set serverEntry and remove the late input override.`,
+          );
+        }
+      },
     },
     configEnvironment(name, _config, { command }) {
       if (workers.has(name)) {
@@ -81,12 +105,21 @@ export const viteEffectEntryPlugin = (
         };
       }
     },
-    resolveId(id, importer) {
-      if (id === VITE_EFFECT_ENTRY) return RESOLVED_ENTRY;
-      if (importer === RESOLVED_ENTRY) {
-        // The synthetic importer has no directory for package resolution.
-        return this.resolve(id, path.join(root, "package.json"), { skipSelf: true });
-      }
+    resolveId: {
+      order: "pre",
+      async handler(id, importer) {
+        if (id === VITE_EFFECT_ENTRY) return RESOLVED_ENTRY;
+        if (importer !== RESOLVED_ENTRY) return;
+        // Resolve from the project because the generated importer has no directory.
+        const rootImporter = path.join(root, "package.json");
+        if (id === framework && !path.isAbsolute(id) && !/^[\w+.-]+:/.test(id)) {
+          const relative = await this.resolve(path.resolve(root, id), rootImporter, {
+            skipSelf: true,
+          });
+          if (relative) return relative;
+        }
+        return this.resolve(id, rootImporter, { skipSelf: true });
+      },
     },
     load(id) {
       if (id === RESOLVED_ENTRY) {
