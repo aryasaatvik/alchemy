@@ -83,13 +83,6 @@ export class RpcProviderProxy extends Context.Service<
 
 export const SPAWNER_URL_ENV_KEY = "ALCHEMY_RPC_SPAWNER_URL" as const;
 
-/**
- * The one sidecar entry every RPC-backed provider is served from.
- * Resolve through package exports. The active export conditions select `src/`
- * under Bun or the dev loader and `lib/` in a published Node install.
- */
-export const SIDECAR_ENTRY_URL = import.meta.resolve("alchemy/Local/Sidecar");
-
 interface ClientSession {
   readonly rpc: RpcStub<RpcProxyApi>;
   readonly socket: WebSocket;
@@ -116,7 +109,11 @@ const make = Effect.fn(function* (spawnerUrl: string) {
 
   const getSession = Effect.fn(
     function* (sessionEnv: string) {
-      const payload: RpcSpawnPayload = { serverEntryUrl: SIDECAR_ENTRY_URL };
+      // Resolve using the host's package export conditions only when spawning.
+      // A Worker can load this module without supporting import.meta.resolve.
+      const payload: RpcSpawnPayload = {
+        serverEntryUrl: import.meta.resolve("alchemy/Local/Sidecar"),
+      };
       const response = yield* client.post(spawnerUrl, {
         body: yield* HttpBody.json(payload),
       });
