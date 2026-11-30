@@ -132,6 +132,7 @@ export const viteEffectEntryPlugin = (
       if (id === RESOLVED_ENTRY) {
         return makeEffectVirtualEntry(entry.exports, entry.stack, {
           framework,
+          root,
           entryWrapper: entry.entryWrapper,
         })(entry.mainPath);
       }

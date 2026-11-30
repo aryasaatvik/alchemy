@@ -29,6 +29,9 @@ test.provider(
       const alias = yield* HttpClient.get(new URL("/api/alias", url));
       expect(alias.status).toBe(200);
       expect(yield* alias.text).toBe("Aliased hello, Vite RPC!");
+      const native = yield* HttpClient.get(new URL("/api/native", url));
+      expect(native.status).toBe(200);
+      expect(yield* native.text).toBe("Native Vite RPC!");
       yield* exerciseViteEffectWorker(url!);
     }).pipe(Effect.ensuring(stack.destroy().pipe(Effect.orDie))),
   { tags: ["provider:cloudflare", "provider:cloudflare:website", "local"], timeout: 90_000 },

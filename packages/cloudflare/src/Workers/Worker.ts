@@ -135,6 +135,8 @@ export type WorkerCodeUpdateStrategy =
     };
 
 export type WorkerServices =
+  // Hosted declarations can register resources owned by the Worker's providers.
+  | Providers
   | Worker
   | WebhookHost
   | Request

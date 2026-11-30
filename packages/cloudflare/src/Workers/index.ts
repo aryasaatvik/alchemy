@@ -21,6 +21,7 @@ export * from "./HttpServer.ts";
 export * from "./InferEnv.ts";
 export * from "./IssueAutomation.ts";
 export * from "./LocalWorkerProvider.ts";
+export { NativeExport, type NativeExportOptions } from "./NativeExport.ts";
 export * from "./ObservabilityDestination.ts";
 export * from "./RateLimit.ts";
 export * from "./RateLimitBinding.ts";

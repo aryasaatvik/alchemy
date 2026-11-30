@@ -46,7 +46,14 @@ export default class ViteEffectWorker extends Cloudflare.Website.Vite<ViteEffect
     compatibility: { date: "2026-11-01", flags: ["nodejs_compat"] },
     dev: { port: 0 },
     memo: {
-      include: ["vite.config.ts", "worker.ts", "entry-wrapper.ts", "package.json", "src/**"],
+      include: [
+        "vite.config.ts",
+        "worker.ts",
+        "entry-wrapper.ts",
+        "native-api.ts",
+        "package.json",
+        "src/**",
+      ],
       lockfile: true,
     },
   },
@@ -56,6 +63,12 @@ export default class ViteEffectWorker extends Cloudflare.Website.Vite<ViteEffect
     const receipts = yield* Receipt;
     const greet = yield* Workflows.RunWorkflow(Greet);
     const framework = yield* Cloudflare.Website.Framework;
+    yield* Cloudflare.NativeExport({
+      kind: "entrypoint",
+      className: "NativeViteApi",
+      module: "./native-api.ts",
+      exportName: "NativeApi",
+    });
     yield* Cloudflare.Entrypoint(
       "ViteApi",
       Effect.succeed({
@@ -81,6 +94,21 @@ export default class ViteEffectWorker extends Cloudflare.Website.Vite<ViteEffect
         const request = yield* Cloudflare.Request;
         const { pathname, searchParams } = new URL(request.url);
         const id = searchParams.get("id") ?? "";
+        if (pathname === "/api/native") {
+          const context = yield* Cloudflare.WorkerExecutionContext;
+          const { raw } = yield* context.exports
+            .NativeViteApi({
+              props: { label: "Native" },
+            })
+            .pipe(Effect.orDie);
+          const greet: (name: string, punctuation: string) => Promise<string> = Reflect.get(
+            raw,
+            "greet",
+          );
+          return HttpServerResponse.text(
+            yield* Effect.promise(() => Reflect.apply(greet, raw, ["Vite RPC", "!"])),
+          );
+        }
         if (pathname === "/api/wrapper" || pathname === "/api/named" || pathname === "/api/alias") {
           const context = yield* Cloudflare.WorkerExecutionContext;
           const { raw } = yield* (

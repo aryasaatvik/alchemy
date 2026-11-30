@@ -5196,9 +5196,13 @@ export const LiveWorkerProvider = () =>
               Object.keys(doExports),
               news.exports,
             );
+            const workflowClasses = Object.entries(news.exports ?? {}).flatMap(([name, entry]) =>
+              entry.kind === "native" && entry.nativeKind === "workflow" ? [name] : [],
+            );
             const placeholderScript = makePlaceholderScript(
               doClasses,
               Object.keys(namedEntrypoints),
+              workflowClasses,
             );
             placeholder = yield* putWorkerScript({
               accountId,
@@ -5208,9 +5212,9 @@ export const LiveWorkerProvider = () =>
                 mainModule,
                 bindings:
                   doClasses.length > 0
-                    ? doClasses.map((className) => ({
+                    ? durableObjects.map(({ bindingName, className }) => ({
                         type: "durable_object_namespace" as const,
-                        name: className,
+                        name: bindingName ?? className,
                         className,
                       }))
                     : undefined,
@@ -5968,7 +5972,7 @@ const observedStorage = (
  *
  * @internal
  */
-const buildDurableObjectExports = (params: {
+export const buildDurableObjectExports = (params: {
   scriptName: string;
   observedNamespaces: readonly ObservedDurableObjectNamespace[];
   hostedClasses: readonly string[];
@@ -6033,13 +6037,24 @@ export const workerEntrypointExports = (
     const exports: Record<string, workers.PutScriptMetadataExport> = Object.create(null);
     const names = new Set(Object.keys(entrypoints ?? {}));
     for (const [name, entry] of Object.entries(declaredExports ?? {})) {
-      if (entry.kind === "entrypoint") names.add(name);
+      if (
+        entry.kind === "entrypoint" ||
+        (entry.kind === "native" && entry.nativeKind === "entrypoint")
+      ) {
+        names.add(name);
+      }
+      if (
+        entry.kind === "workflow" ||
+        (entry.kind === "native" && entry.nativeKind === "workflow")
+      ) {
+        reserved.add(name);
+      }
     }
     for (const name of names) {
       if (reserved.has(name)) {
         return yield* new InvalidWorkerEntrypoints({
           scriptName,
-          reason: `worker "${scriptName}" declares or configures entrypoint "${name}", but "${name}" is a Durable Object export of this Worker. Entrypoint settings apply to WorkerEntrypoint exports and the default export only.`,
+          reason: `worker "${scriptName}" declares or configures entrypoint "${name}", but "${name}" is a Durable Object or Workflow export of this Worker. Entrypoint settings apply to WorkerEntrypoint exports and the default export only.`,
         });
       }
       exports[name] = { type: "worker", cache: entrypoints?.[name]?.cache };
@@ -6201,7 +6216,11 @@ function bumpMigrationTagVersion(oldTag: string | undefined): string | undefined
  * technique `DurableObjectBridge` uses) so that every RPC method name
  * resolves to the reset.
  */
-const makePlaceholderScript = (doClasses: readonly string[], entrypoints: readonly string[]) => {
+const makePlaceholderScript = (
+  doClasses: readonly string[],
+  entrypoints: readonly string[],
+  workflows: readonly string[],
+) => {
   const worker = `export default { fetch() { return new Response("Alchemy worker is being deployed...", { status: 503, headers: { "Cache-Control": "no-store" } }) } };\n`;
   const named =
     entrypoints.length === 0
@@ -6209,7 +6228,13 @@ const makePlaceholderScript = (doClasses: readonly string[], entrypoints: readon
       : `import { WorkerEntrypoint } from "cloudflare:workers";
 ${entrypoints.map((name, index) => `class Entrypoint${index} extends WorkerEntrypoint {}\nexport { Entrypoint${index} as ${JSON.stringify(name)} };`).join("\n")}
 `;
-  if (doClasses.length === 0) return worker + named;
+  const workflowExports =
+    workflows.length === 0
+      ? ""
+      : `import { WorkflowEntrypoint } from "cloudflare:workers";
+${workflows.map((name, index) => `class Workflow${index} extends WorkflowEntrypoint { run() { throw new Error("Alchemy worker is being deployed..."); } }\nexport { Workflow${index} as ${JSON.stringify(name)} };`).join("\n")}
+`;
+  if (doClasses.length === 0) return worker + named + workflowExports;
   return `import { DurableObject } from "cloudflare:workers";
 
 const alchemyResetReason = ${JSON.stringify(placeholderResetReason)};
@@ -6227,7 +6252,7 @@ class AlchemyPlaceholderDurableObject extends DurableObject {
   alarm() { this.ctx.abort(alchemyResetReason); }
 }
 
-${worker}${named}${doClasses.map((className, i) => `const Placeholder${i} = class extends AlchemyPlaceholderDurableObject {};\nexport { Placeholder${i} as ${JSON.stringify(className)} };`).join("\n")}
+${worker}${named}${workflowExports}${doClasses.map((className, i) => `const Placeholder${i} = class extends AlchemyPlaceholderDurableObject {};\nexport { Placeholder${i} as ${JSON.stringify(className)} };`).join("\n")}
 `;
 };
 
@@ -6247,12 +6272,14 @@ function mergeDurableObjectClasses(
   exportDerived: ReadonlyArray<{
     logicalId: string;
     className: string;
+    bindingName?: string;
     transferredFrom?: string | string[];
     storage?: "sqlite" | "legacy-kv";
   }>,
   bindingDerived: ReadonlyArray<{
     logicalId: string;
     className: string;
+    bindingName: string;
     transferredFrom?: string | string[];
     storage?: "sqlite" | "legacy-kv";
   }>,
@@ -6264,7 +6291,11 @@ function mergeDurableObjectClasses(
   );
 }
 
-function getDurableObjectBindings(bindings: ReadonlyArray<ResourceBinding>, workerName: string) {
+/** @internal */
+export function getDurableObjectBindings(
+  bindings: ReadonlyArray<ResourceBinding>,
+  workerName: string,
+) {
   // Resource authors (and the `make`/`yield* Tag`/plan-vs-apply machinery)
   // can register the same DO binding multiple times under the same logical
   // id — `binding()` is a plain `worker.bind` and intentionally has no

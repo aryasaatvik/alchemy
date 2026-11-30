@@ -1,6 +1,9 @@
+import * as Cloudflare from "@alchemy.run/cloudflare";
 import { relativeWorkerMain } from "@alchemy.run/cloudflare/Workers/Worker";
 import {
+  buildDurableObjectExports,
   encodeDurableObjectTags,
+  getDurableObjectBindings,
   getDurableObjectTagMap,
   normalizeStateDomains,
   orderObservedWorkerRoutes,
@@ -16,10 +19,16 @@ import {
   workerEntrypointExports,
 } from "@alchemy.run/cloudflare/Workers/WorkerProvider";
 import { describe, expect, test } from "@alchemy.run/test";
+import * as Test from "@alchemy.run/test/Alchemy";
 import { deepEqual } from "alchemy/Diff";
+import * as Stack from "alchemy/Stack";
+import { Stage } from "alchemy/Stage";
+import { inMemoryState } from "alchemy/State";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
+
+const { test: localTest } = Test.make({ providers: Cloudflare.providers(), dev: true });
 
 describe(
   "WorkerProvider",
@@ -59,6 +68,84 @@ describe(
         expect(Result.isFailure(result) && result.failure._tag).toBe("InvalidWorkerEntrypoints");
       });
     });
+
+    localTest(
+      "native declarations plan bindings and SQLite metadata by the split class and binding names",
+      Effect.gen(function* () {
+        const stack = yield* Stack.make({
+          name: "NativeExportsMetadata",
+          providers: Cloudflare.providers(),
+          state: inMemoryState(),
+        })(
+          Cloudflare.Worker(
+            "NativeMetadata",
+            { main: import.meta.url },
+            Effect.gen(function* () {
+              yield* Cloudflare.NativeExport({
+                kind: "durableObject",
+                className: "DashboardAgent",
+                bindingName: "DASHBOARD_AGENT",
+                module: "./host-must-never-import-this.ts",
+                exportName: "Dashboard",
+              });
+              yield* Cloudflare.NativeExport({
+                kind: "entrypoint",
+                className: "DynamicWorkflowBinding",
+                module: "@cloudflare/dynamic-workflows",
+                exportName: "DynamicWorkflowBinding",
+              });
+              yield* Cloudflare.NativeExport({
+                kind: "workflow",
+                className: "AgentModuleWorkflow",
+                bindingName: "AGENT_MODULE_WORKFLOWS",
+                module: "./host-must-never-import-this.ts",
+                exportName: "Workflow",
+                workflowName: "existing-workflow",
+              });
+              return {};
+            }),
+          ),
+        ).pipe(Effect.provideService(Stage, "test"));
+        const bindings = Object.values(stack.bindings).flat();
+        const durableObjects = getDurableObjectBindings(bindings, "native-test");
+        expect(durableObjects).toMatchObject([
+          {
+            logicalId: "DASHBOARD_AGENT",
+            bindingName: "DASHBOARD_AGENT",
+            className: "DashboardAgent",
+          },
+        ]);
+        expect(getDurableObjectTagMap(encodeDurableObjectTags(durableObjects))).toEqual({
+          DASHBOARD_AGENT: "DashboardAgent",
+        });
+        expect(bindings.flatMap((binding) => binding.data.bindings ?? [])).toContainEqual({
+          type: "workflow",
+          name: "AGENT_MODULE_WORKFLOWS",
+          className: "AgentModuleWorkflow",
+          workflowName: "existing-workflow",
+        });
+        const hostedClasses = durableObjects.map((binding) => binding.className);
+        const doExports = buildDurableObjectExports({
+          scriptName: "native-test",
+          observedNamespaces: [],
+          hostedClasses,
+          renamedClasses: [],
+          deletedClasses: [],
+          transferredClasses: [],
+        });
+        expect(doExports).toEqual({
+          DashboardAgent: { type: "durable-object", storage: "sqlite" },
+        });
+        const named = yield* workerEntrypointExports(
+          "native-test",
+          undefined,
+          hostedClasses,
+          stack.output.Props.exports,
+        );
+        expect(named).toEqual({ DynamicWorkflowBinding: { type: "worker", cache: undefined } });
+      }),
+      { tags: ["unit", "local", "provider:cloudflare", "provider:cloudflare:worker"] },
+    );
 
     describe("normalizeStateDomains", () => {
       // Worker state has gone through three generations: <= beta.44 stored each
