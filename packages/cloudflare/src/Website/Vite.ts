@@ -1,6 +1,11 @@
 import type { InputProps } from "alchemy/Input";
+import type { Named, Tag } from "alchemy/Named";
+import type { MakeShape, PlatformIdentity, PlatformServices } from "alchemy/Platform";
+import type { Rpc } from "alchemy/Rpc";
 import { effectClass } from "alchemy/Util/effect";
+import type { ConfigError } from "effect/Config";
 import * as Effect from "effect/Effect";
+import type { Container } from "../Containers/Container.ts";
 import type { Providers } from "../Providers.ts";
 import type { AssetsConfig } from "../Workers/Assets.ts";
 import {
@@ -10,7 +15,11 @@ import {
   type WorkerAssetsConfig,
   type WorkerBindingProps,
   type WorkerProps,
+  type WorkerServices,
+  type WorkerShape,
+  type WorkerTypeId,
 } from "../Workers/Worker.ts";
+import { Framework, frameworkPlanStub } from "./Framework.ts";
 
 export interface ViteProps<Bindings extends WorkerBindingProps = {}>
   extends Omit<WorkerProps<Bindings>, "vite" | "main" | "assets" | "rules">, ViteOptions {
@@ -20,6 +29,8 @@ export interface ViteProps<Bindings extends WorkerBindingProps = {}>
    */
   assets?: AssetsConfig;
 }
+
+type ViteEffectProps = InputProps<ViteProps & { main: string }>;
 
 /**
  * A Cloudflare Worker deployed from a Vite project.
@@ -281,6 +292,24 @@ export interface ViteProps<Bindings extends WorkerBindingProps = {}>
  */
 export const Vite: {
   <Self>(): {
+    <
+      const Id extends string,
+      Shape extends WorkerShape,
+      Req extends WorkerServices | PlatformServices | Tag,
+      PropsReq = never,
+    >(
+      id: Id,
+      props: ViteEffectProps | Effect.Effect<ViteEffectProps, ConfigError, PropsReq>,
+      impl: Effect.Effect<Shape, ConfigError, Req>,
+    ): Effect.Effect<
+      Worker & Rpc<Self>,
+      never,
+      Extract<Req, Container.Application<any>> | Providers | PropsReq
+    > &
+      Named<Id> &
+      PlatformIdentity<Id> & {
+        new (): MakeShape<Shape, WorkerShape> & Named<Id> & Tag<WorkerTypeId>;
+      };
     <const Bindings extends WorkerBindingProps = {}, Req = never>(
       id: string,
       propsEff?:
@@ -295,6 +324,21 @@ export const Vite: {
       }>;
     };
   };
+  <
+    const Id extends string,
+    Shape extends WorkerShape,
+    Req extends WorkerServices | PlatformServices,
+  >(
+    id: Id,
+    props: ViteEffectProps | Effect.Effect<ViteEffectProps, ConfigError>,
+    impl: Effect.Effect<Shape, ConfigError, Req>,
+  ): Effect.Effect<
+    Worker & Rpc<Shape>,
+    never,
+    Extract<Req, Container.Application<any>> | Providers
+  > &
+    Named<Id> &
+    PlatformIdentity<Id>;
   <const Bindings extends WorkerBindingProps = {}, Req = never>(
     id: string,
     propsEff?:
@@ -310,31 +354,49 @@ export const Vite: {
     never,
     Req | Providers
   >;
-} = (<const Bindings extends WorkerBindingProps = {}, Req = never>(
+} = ((
   id?: string,
-  propsEff?:
-    | InputProps<ViteProps<Bindings>>
-    | Effect.Effect<InputProps<ViteProps<Bindings>>, never, Req>,
-) =>
-  id === undefined
-    ? <const Bindings extends WorkerBindingProps = {}, Req = never>(
-        id: string,
-        propsEff?:
-          | InputProps<ViteProps<Bindings>>
-          | Effect.Effect<InputProps<ViteProps<Bindings>>, never, Req>,
-      ) => effectClass(Vite(id, propsEff))
-    : Worker(
-        id,
-        Effect.map(Effect.isEffect(propsEff) ? propsEff : Effect.succeed(propsEff), (props) => ({
-          ...props,
-          main: null,
-          vite: {
-            main: props?.main,
-            prerenderWorker: props?.prerenderWorker,
-            rootDir: props?.rootDir,
-            mode: props?.mode,
-            memo: props?.memo,
-            viteEnvironments: props?.viteEnvironments,
-          },
-        })),
-      )) as any;
+  propsEff?: InputProps<ViteProps> | Effect.Effect<InputProps<ViteProps>, ConfigError>,
+  impl?: Effect.Effect<WorkerShape, ConfigError>,
+) => {
+  const propsFor = <R>(
+    propsEff:
+      | InputProps<ViteProps>
+      | Effect.Effect<InputProps<ViteProps>, ConfigError, R>
+      | undefined,
+    effect: boolean,
+  ) =>
+    Effect.map(Effect.isEffect(propsEff) ? propsEff : Effect.succeed(propsEff), (props) => ({
+      ...props,
+      main: effect ? props?.main : null,
+      vite: {
+        main: effect ? undefined : props?.main,
+        ...(effect && { serverEntry: props?.serverEntry }),
+        prerenderWorker: props?.prerenderWorker,
+        rootDir: props?.rootDir,
+        mode: props?.mode,
+        memo: props?.memo,
+        viteEnvironments: props?.viteEnvironments,
+      },
+    }));
+
+  const providePlanFramework = (impl: Effect.Effect<WorkerShape, ConfigError>) =>
+    globalThis.__ALCHEMY_RUNTIME__
+      ? impl
+      : Effect.provideService(impl, Framework, frameworkPlanStub);
+
+  if (id === undefined) {
+    return (
+      id: string,
+      propsEff?: InputProps<ViteProps> | Effect.Effect<InputProps<ViteProps>, ConfigError>,
+      impl?: Effect.Effect<WorkerShape, ConfigError>,
+    ) =>
+      impl === undefined
+        ? effectClass(Worker(id, propsFor(propsEff, false)))
+        : Worker<unknown>()(id, propsFor(propsEff, true), providePlanFramework(impl));
+  }
+
+  return impl === undefined
+    ? Worker(id, propsFor(propsEff, false))
+    : Worker(id, propsFor(propsEff, true), providePlanFramework(impl));
+}) as any;
