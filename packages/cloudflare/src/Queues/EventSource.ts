@@ -14,10 +14,8 @@ import { Consumer } from "./Consumer.ts";
 import type { Queue } from "./Queue.ts";
 
 /**
- * Subscriber settings — the same shape Cloudflare's `Consumer`
- * accepts. `consumeQueueMessages(queue, props, handler)` passes these
- * through to the auto-created `Cloudflare.Queues.Consumer` so a single
- * call captures both runtime and deploy-time intent.
+ * Subscriber settings for `consumeQueueMessages(queue, props, handler)`.
+ * Consumer settings are forwarded to the auto-created Cloudflare resource.
  */
 export interface MessagesProps {
   /** Maximum messages per batch. */
@@ -36,6 +34,12 @@ export interface MessagesProps {
    * forwarded to Cloudflare.
    */
   retryDelay?: Duration.Input;
+  /**
+   * How to settle messages the handler leaves untouched when it succeeds.
+   * A failed handler always retries its unsettled messages.
+   * @default "ack"
+   */
+  unsettled?: "ack" | "retry";
   /**
    * Queue that receives messages after `maxRetries` failed deliveries.
    * Pass the Queue resource, a `Queue.ref(...)` to one, or a queue name.
@@ -72,6 +76,24 @@ export const toConsumerSettings = (props: MessagesProps) => ({
  */
 export type Message<Body = unknown> = cf.Message<Body>;
 
+/** Acknowledge one queue message when the Effect runs. */
+export const ackMessage = <Body>(message: Message<Body>): Effect.Effect<void> =>
+  Effect.sync(() => message.ack());
+
+/**
+ * Retry one queue message when the Effect runs. An explicit delay is
+ * rounded up to whole seconds. Omit it to use the consumer's retry delay.
+ */
+export const retryMessage = <Body>(
+  message: Message<Body>,
+  delay?: Duration.Input,
+): Effect.Effect<void> =>
+  Effect.sync(() =>
+    delay === undefined
+      ? message.retry()
+      : message.retry({ delaySeconds: DurationUtil.toSeconds(delay) }),
+  );
+
 /**
  * Subscribe to a Cloudflare Queue with an Effect stream handler.
  *
@@ -85,12 +107,10 @@ export type Message<Body = unknown> = cf.Message<Body>;
  *   this Worker. No manual `Consumer` wiring needed in
  *   `alchemy.run.ts`.
  *
- * Acking semantics: if `process` succeeds, every message in the
- * batch is `ack()`ed; if it fails, every message is `retry()`ed
- * and Cloudflare applies `maxRetries` / `retryDelay` from the
- * settings before dead-lettering. Per-message control is still
- * available by calling `msg.ack()` / `msg.retry()` inside the
- * handler.
+ * The handler can acknowledge or retry each message. When it finishes,
+ * Alchemy settles only the messages it left untouched. Success acknowledges
+ * them by default, or retries them with `unsettled: "retry"`. Failure
+ * logs the cause and retries them using the consumer settings.
  *
  * ### Consuming a Queue
  * **Example:** Handle each batch as a Stream
@@ -99,6 +119,25 @@ export type Message<Body = unknown> = cf.Message<Body>;
  *   Stream.runForEach(stream, (msg) => Effect.log(`event ${msg.body.id}`)),
  * );
  * ```
+ *
+ * ### Settling Messages Individually
+ * **Example:** Acknowledge accepted messages and delay a retry
+ * ```typescript
+ * yield* Cloudflare.Queues.consumeQueueMessages<MyEvent>(queueResource, (stream) =>
+ *   Stream.runForEach(stream, (message) =>
+ *     Effect.gen(function* () {
+ *       const accepted = yield* tryProcess(message.body);
+ *       if (accepted) {
+ *         yield* Cloudflare.Queues.ackMessage(message);
+ *       } else {
+ *         yield* Cloudflare.Queues.retryMessage(message, "30 seconds");
+ *       }
+ *     }),
+ *   ),
+ * );
+ * ```
+ * The native `message.ack()` and `message.retry({ delaySeconds })` methods
+ * also settle the message immediately.
  *
  * ### Tuning Batching and Retries
  * **Example:** Batch size, wait time, and retry backoff
@@ -275,13 +314,32 @@ export const EventSourceLive = Layer.effect(
           const queueName = yield* QueueName;
           if (batch.queue !== queueName) return;
 
-          // oxlint-disable-next-line effecttsgo/any-unknown-in-error-context -- handlers are user programs; failures retry the batch and their requirements are the Worker's
-          yield* process(Stream.fromIterable(batch.messages)).pipe(
-            Effect.tap(() =>
-              Effect.sync(() => {
-                for (const msg of batch.messages) msg.ack();
-              }),
-            ),
+          const unsettled = new Set(batch.messages);
+          const messages = batch.messages.map((message): Message<Body> => ({
+            id: message.id,
+            timestamp: message.timestamp,
+            attempts: message.attempts,
+            body: message.body,
+            ack() {
+              message.ack();
+              unsettled.delete(message);
+            },
+            retry(options) {
+              message.retry(options);
+              unsettled.delete(message);
+            },
+          }));
+          const settleRemaining = (settlement: "ack" | "retry") =>
+            Effect.sync(() => {
+              for (const message of unsettled) {
+                message[settlement]();
+                unsettled.delete(message);
+              }
+            });
+
+          // oxlint-disable-next-line effecttsgo/any-unknown-in-error-context -- handlers are user programs; failures retry their unsettled messages
+          yield* Effect.suspend(() => process(Stream.fromIterable(messages))).pipe(
+            Effect.tap(() => settleRemaining(props.unsettled ?? "ack")),
             Effect.onError((cause) =>
               // Surface the failure so the operator sees what
               // tripped the retry path; without this the only
@@ -289,13 +347,7 @@ export const EventSourceLive = Layer.effect(
               // attempt.
               Effect.logError(
                 `[EventSource] handler failed on queue ` + `"${queueName}": ${Cause.pretty(cause)}`,
-              ).pipe(
-                Effect.andThen(
-                  Effect.sync(() => {
-                    for (const msg of batch.messages) msg.retry();
-                  }),
-                ),
-              ),
+              ).pipe(Effect.andThen(settleRemaining("retry"))),
             ),
             Effect.ignoreCause,
           );
