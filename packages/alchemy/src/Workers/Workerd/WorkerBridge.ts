@@ -66,6 +66,12 @@ export interface WorkerdWorkerBridgeOptions<Runtime extends WorkerRuntimeContext
   readonly buildOptions: SharedBuildOptions;
   /** The workerd handler methods the bridge installs (`fetch`, `queue`, …). */
   readonly handlers: readonly string[];
+  /** Optional fetch handler for entrypoints whose Effect shape omits fetch. */
+  readonly fetchFallback?: (
+    request: Request,
+    env: Record<string, unknown>,
+    context: cf.ExecutionContext,
+  ) => Effect.Effect<Response>;
   /** Per-event services built from workerd's execution context and env. */
   readonly services: (
     context: cf.ExecutionContext,
@@ -134,7 +140,10 @@ export const makeWorkerBridge = <Runtime extends WorkerRuntimeContextLike>(
     Object.defineProperty(WorkerBridge.prototype, method, {
       value: function (this: WorkerBridge, input: any) {
         return this.event(
-          (built) => built.export[method](input, this.env, this.ctx),
+          (built) =>
+            method === "fetch" && options.fetchFallback !== undefined && !built.shape()?.fetch
+              ? [options.fetchFallback(input, this.env, this.ctx), Context.empty()]
+              : built.export[method](input, this.env, this.ctx),
           (exit) =>
             exit._tag === "Success"
               ? Promise.resolve(exit.value)

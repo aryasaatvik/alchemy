@@ -190,6 +190,7 @@ const exportClass = (name: string, base: string, local: string) =>
 export const makeEffectVirtualEntry = (
   exports: Record<string, WorkerExport>,
   stack: { name: string; stage: string },
+  vite?: { framework: string | undefined },
 ) => {
   const doClasses: string[] = [];
   const wfClasses: string[] = [];
@@ -213,9 +214,19 @@ import { env, DurableObject, WorkerEntrypoint${hasWfClasses ? ", WorkflowEntrypo
 import { makeDurableObjectBridge, makeWorkerBridge${hasWfClasses ? ", makeWorkflowBridge" : ""}${hasMigrations ? ", withSqlMigrations" : ""} } from "@alchemy.run/cloudflare/Bridge";
 import { makeEntrypointLayer } from "alchemy/Runtime";
 
-import entrypoint from ${JSON.stringify(importPath)};
+import entrypoint from ${JSON.stringify(importPath)};${
+    vite?.framework === undefined
+      ? ""
+      : `
+import * as framework from ${JSON.stringify(vite.framework)};`
+  }
 
-const meta = {
+const meta = {${
+    vite === undefined
+      ? ""
+      : `
+  framework: ${vite.framework === undefined ? "{}" : "framework.default ?? framework"},`
+  }
   entrypoint: ${hasMigrations ? `withSqlMigrations(entrypoint, ${JSON.stringify(migrations)})` : "entrypoint"},
   stack: {
     name: ${JSON.stringify(stack.name)},

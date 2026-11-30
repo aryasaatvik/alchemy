@@ -443,7 +443,7 @@ export const resolveSource = (
           message: "Failed to load the Vite Worker source. Install vite in your project to use it.",
           cause,
         }),
-    }).pipe(Effect.map((module) => module.makeViteSource(vite)));
+    }).pipe(Effect.map((module) => module.makeViteSource(vite, props.main)));
   }
   if (isPythonMain(props.main)) {
     return Effect.succeed(makePythonSource(props.main));

@@ -7,6 +7,7 @@ import type {
 } from "@alchemy.run/cloudflare-runtime/core";
 import type { CloudflareVitePluginOptions } from "@alchemy.run/cloudflare-runtime/vite";
 import type { BundleOutput } from "alchemy/Bundle/Bundle";
+import type { ViteEffectEntry } from "./Sources/ViteEffectEntry.ts";
 import type { WorkerAssetsConfig, WorkerSourceDescriptor } from "./Worker.ts";
 import type { WorkerBinding } from "./WorkerBinding.ts";
 
@@ -73,6 +74,7 @@ export const VITE_CHILD_READY_SUFFIX = "</ALCHEMY_VITE_ADDRESS>";
  * workerd runtime, credentials, or binding materialization.
  */
 export interface ViteBuildChildConfig {
+  effectEntry?: ViteEffectEntry;
   prerenderWorker?: CloudflareVitePluginOptions["prerenderWorker"];
   /** Absolute project root; also the child process's working directory. */
   rootDir: string;
