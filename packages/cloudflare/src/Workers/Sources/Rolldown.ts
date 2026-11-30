@@ -19,14 +19,7 @@ import { bundleSource } from "./shared.ts";
 export type { WorkerBuildOptions } from "alchemy/Workers/Workerd/Bundle";
 
 export interface WorkerBundleOptions extends Omit<Shared.WorkerBundleOptions, "entry"> {
-  entry:
-    | {
-        kind: "external";
-      }
-    | {
-        kind: "effect";
-        exports: Record<string, WorkerExport>;
-      };
+  entry: SourceContext["entry"] | { kind: "vitest"; exports: readonly EffectEntryExport[] };
   rules?: readonly ModuleRule[] | undefined;
 }
 
@@ -41,7 +34,7 @@ export const workerBundleOptions = (options: {
   props: Pick<WorkerProps, "main" | "isExternal" | "exports" | "build" | "rules">;
   compatibility: WorkerBundleOptions["compatibility"];
   stack: WorkerBundleOptions["stack"];
-}): WorkerBundleOptions => ({
+}): Omit<WorkerBundleOptions, "entry"> & Pick<SourceContext, "entry"> => ({
   id: options.id,
   main: options.props.main!,
   compatibility: options.compatibility,
@@ -170,9 +163,11 @@ export const WorkerBundle = Shared.makeWorkerBundle<WorkerBundleOptions, Additio
   loadCompatPlugins: () =>
     import("@alchemy.run/cloudflare-runtime/rolldown").then((module) => module.default),
   virtualEntry: (options) =>
-    options.entry.kind === "effect"
-      ? makeEffectVirtualEntry(describeEffectExports(options.entry.exports), options.stack)
-      : undefined,
+    options.entry.kind === "vitest"
+      ? makeEffectVirtualEntry(options.entry.exports, options.stack, { vitest: true })
+      : options.entry.kind === "effect"
+        ? makeEffectVirtualEntry(describeEffectExports(options.entry.exports), options.stack)
+        : undefined,
   moduleRules: (options, main) =>
     realGlobs(options.rules).pipe(Effect.map((rules) => toModuleRules(main, rules))),
   mapError: withRulesHint,
@@ -182,10 +177,38 @@ export const WorkerBundle = Shared.makeWorkerBundle<WorkerBundleOptions, Additio
  * Export a bridge class under `name`. A name that isn't an identifier, like
  * `Billing.Account`, is exported by alias.
  */
-const exportClass = (name: string, base: string, local: string) =>
-  /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name)
+const exportClass = (name: string, base: string, local: string, vitest = false) => {
+  const identifier = /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name);
+  if (vitest) {
+    return identifier
+      ? `export const ${name} = withRpcPrototype(${base});`
+      : `const ${local} = withRpcPrototype(${base});\nexport { ${local} as ${JSON.stringify(name)} };`;
+  }
+  return identifier
     ? `export class ${name} extends ${base} {}`
     : `const ${local} = class extends ${base} {};\nexport { ${local} as ${JSON.stringify(name)} };`;
+};
+
+// The pool checks the exported prototype before forwarding an RPC call.
+// Construct the unmodified bridge so its instance proxy still dispatches it.
+const vitestRpcPrototype = `const withRpcPrototype = (Bridge) => {
+  class Wrapped extends Bridge {
+    constructor(...args) { return new Bridge(...args); }
+  }
+  Object.setPrototypeOf(Wrapped.prototype, new Proxy(Bridge.prototype, {
+    has(target, key) {
+      return Reflect.has(target, key) || (typeof key === "string" && key !== "then");
+    },
+    get(target, key, receiver) {
+      return !Reflect.has(target, key) && receiver instanceof Bridge
+        ? Reflect.get(receiver, key)
+        : Reflect.get(target, key, receiver);
+    },
+  }));
+  return Wrapped;
+};
+
+`;
 
 /** The code generator needs names and migration data, not runtime closures. */
 export type EffectEntryExport = { readonly name: string } & (
@@ -210,8 +233,10 @@ export const describeEffectExports = (
 export const makeEffectVirtualEntry = (
   exports: readonly EffectEntryExport[],
   stack: { name: string; stage: string },
-  vite?: { framework: string | undefined },
+  options?: { framework: string | undefined } | { vitest: true },
 ) => {
+  const vite = options && "framework" in options ? options : undefined;
+  const vitest = options !== undefined && "vitest" in options;
   const doClasses: string[] = [];
   const wfClasses: string[] = [];
   const migrations: Record<string, SqlMigrationSnapshot> = {};
@@ -261,7 +286,13 @@ ${
   Object.defineProperty(bridge, Symbol.for("alchemy.workerd.rpcProxy"), { value: true });
 
 `
-}export default ${vite === undefined ? "makeWorkerBridge(WorkerEntrypoint, meta)" : "withRpcProxy(makeWorkerBridge(WorkerEntrypoint, meta))"};
+}${vitest ? vitestRpcPrototype : ""}export default ${
+    vitest
+      ? "withRpcPrototype(makeWorkerBridge(WorkerEntrypoint, meta))"
+      : vite === undefined
+        ? "makeWorkerBridge(WorkerEntrypoint, meta)"
+        : "withRpcProxy(makeWorkerBridge(WorkerEntrypoint, meta))"
+  };
 
 // export class proxy stubs for Durable Objects and Workflows
 ${[
@@ -275,6 +306,7 @@ ${[
               ? `DurableObjectBridge(${JSON.stringify(id)})`
               : `withRpcProxy(DurableObjectBridge(${JSON.stringify(id)}))`,
             `DurableObjectClass${i}`,
+            vitest,
           ),
         ),
       ]
