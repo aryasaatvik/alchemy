@@ -27,6 +27,14 @@ export type QueueMessage<Body = unknown> = cf.Message<Body>;
 export const listenQueue = Effect.fn(function* <Body, Req>(
   queueName: Effect.Effect<string>,
   process: (stream: Stream.Stream<QueueMessage<Body>>) => Effect.Effect<void, unknown, any>,
+  options?: {
+    /**
+     * What happens to messages the handler neither acked nor retried when it
+     * succeeds. A failed handler always retries its unsettled messages.
+     * @default "ack"
+     */
+    readonly unsettled?: "ack" | "retry";
+  },
 ) {
   // Resolved per call rather than when the event source's Layer is built:
   // capturing it there would leak the requirement into the Worker's init.
@@ -39,25 +47,42 @@ export const listenQueue = Effect.fn(function* <Body, Req>(
       const name = yield* queueName;
       if (batch.queue !== name) return;
 
-      yield* process(Stream.fromIterable(batch.messages)).pipe(
-        Effect.tap(() =>
-          Effect.sync(() => {
-            for (const msg of batch.messages) msg.ack();
-          }),
-        ),
+      // A message the handler settles itself is left alone; the rest are
+      // settled together once the handler finishes.
+      const unsettled = new Set(batch.messages);
+      const messages = batch.messages.map(
+        (message): QueueMessage<Body> => ({
+          id: message.id,
+          timestamp: message.timestamp,
+          attempts: message.attempts,
+          body: message.body,
+          ack() {
+            message.ack();
+            unsettled.delete(message);
+          },
+          retry(retryOptions) {
+            message.retry(retryOptions);
+            unsettled.delete(message);
+          },
+        }),
+      );
+      const settleRemaining = (settlement: "ack" | "retry") =>
+        Effect.sync(() => {
+          for (const message of unsettled) {
+            message[settlement]();
+            unsettled.delete(message);
+          }
+        });
+
+      yield* Effect.suspend(() => process(Stream.fromIterable(messages))).pipe(
+        Effect.tap(() => settleRemaining(options?.unsettled ?? "ack")),
         Effect.onError((cause) =>
           // Surface the failure so the operator sees what tripped the
           // retry path; without this the only signal is the message
           // reappearing on the next attempt.
           Effect.logError(
             `[EventSource] handler failed on queue "${name}": ${Cause.pretty(cause)}`,
-          ).pipe(
-            Effect.andThen(
-              Effect.sync(() => {
-                for (const msg of batch.messages) msg.retry();
-              }),
-            ),
-          ),
+          ).pipe(Effect.andThen(settleRemaining("retry"))),
         ),
         Effect.ignoreCause,
       );
