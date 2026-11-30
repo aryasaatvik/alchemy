@@ -10,6 +10,7 @@ import * as pathe from "pathe";
 import EntrypointPropsWorker from "./fixtures/entrypoint-props/effect-worker.ts";
 import { AsyncEntrypointPropsWorker } from "./fixtures/entrypoint-props/stack.ts";
 import NamedWorker from "./fixtures/vitest-bundle/named-worker.ts";
+import { makeNativeRolldownWorker } from "./fixtures/vitest-bundle/native-rolldown-worker.ts";
 import type { Api } from "./fixtures/worker-entrypoint-binding/entrypoint-target-worker.ts";
 
 // `dev: true` runs local providers behind the RPC sidecar proxy by default,
@@ -214,6 +215,31 @@ test.provider(
         expect(response.status).toBe(502);
         expect(yield* response.text).toContain(message);
       }
+    }).pipe(Effect.ensuring(stack.destroy().pipe(Effect.orDie))),
+  { tags: ["provider:cloudflare", "provider:cloudflare:worker", "local"], timeout: 90_000 },
+);
+
+test.provider(
+  "Rolldown dev preserves native entrypoint props and Durable Object identity on redeploy",
+  (stack) =>
+    Effect.gen(function* () {
+      yield* stack.destroy();
+      const { url } = yield* stack.deploy(makeNativeRolldownWorker("first"));
+      const first = JSON.parse(yield* getTextReady(url!));
+      expect(first).toMatchObject({
+        count: 1,
+        message: "Bound native Rolldown RPC!",
+        revision: "first",
+      });
+
+      const redeployed = yield* stack.deploy(makeNativeRolldownWorker("second"));
+      const second = JSON.parse(yield* getTextReady(redeployed.url!));
+      expect(second).toEqual({
+        count: 2,
+        id: first.id,
+        message: "Bound native Rolldown RPC!",
+        revision: "second",
+      });
     }).pipe(Effect.ensuring(stack.destroy().pipe(Effect.orDie))),
   { tags: ["provider:cloudflare", "provider:cloudflare:worker", "local"], timeout: 90_000 },
 );

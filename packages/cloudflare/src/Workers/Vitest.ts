@@ -99,8 +99,10 @@ const readWorker = async (
  * process cannot evaluate the declaration.
  * Restart Vitest after changing the declaration or its SQL migrations.
  * The Workers pool scans the original source for named exports. List
- * names declared with `Cloudflare.Entrypoint` in the pool's
- * `additionalExports` option to expose them to service bindings and loopbacks.
+ * generated names in `additionalExports` if the pool cannot infer their
+ * types from bindings. Use `"WorkerEntrypoint"`, `"DurableObject"`, or
+ * `"WorkflowEntrypoint"` for the matching class. The same applies to
+ * native classes declared with `Cloudflare.NativeExport`.
  *
  * ### Configuring the Workers Pool
  * **Example:** vitest.config.ts with an Effect Worker
@@ -192,6 +194,7 @@ export const workerBundle = (options: WorkerBundlePluginOptions): Plugin => {
       const { files } = await Effect.runPromise(
         Effect.gen(function* () {
           const bundler = yield* WorkerBundle;
+          const build = options.build ?? worker.build;
           return yield* bundler.build({
             id: worker.id,
             main,
@@ -203,7 +206,8 @@ export const workerBundle = (options: WorkerBundlePluginOptions): Plugin => {
               entryWrapper: options.entryWrapper,
               root,
             },
-            extraOptions: options.build ?? worker.build,
+            // The pool loads a module through Vite and cannot serve its sibling chunks.
+            extraOptions: { ...build, output: { ...build?.output, codeSplitting: false } },
             rules: worker.rules,
           });
         }).pipe(Effect.provide(PlatformServices)),

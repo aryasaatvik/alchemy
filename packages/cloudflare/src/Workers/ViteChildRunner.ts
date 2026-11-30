@@ -219,8 +219,11 @@ const program = Effect.scoped(
               context: runtimeContext,
               entrypoints: [
                 ...selfEntrypoints,
-                ...(config.effectEntry?.exports ?? []).flatMap(({ kind, name }) =>
-                  kind === "entrypoint" ? [name] : [],
+                ...(config.effectEntry?.exports ?? []).flatMap((entry) =>
+                  entry.kind === "entrypoint" ||
+                  (entry.kind === "native" && entry.nativeKind === "entrypoint")
+                    ? [entry.name]
+                    : [],
                 ),
               ],
             },

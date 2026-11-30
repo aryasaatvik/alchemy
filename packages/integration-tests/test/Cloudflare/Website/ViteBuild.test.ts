@@ -164,6 +164,52 @@ describe("Effect Worker entry generator", () => {
   );
 
   devTest(
+    "re-exports native classes unchanged from the project root for all bundle targets",
+    Effect.sync(() => {
+      const root = "/fixture/project";
+      const native = [
+        {
+          name: "DashboardAgent",
+          kind: "native",
+          nativeKind: "durableObject",
+          module: "./agent.ts",
+          exportName: "Dashboard",
+        },
+        {
+          name: "DynamicWorkflowBinding",
+          kind: "native",
+          nativeKind: "entrypoint",
+          module: "@cloudflare/dynamic-workflows",
+          exportName: "DynamicWorkflowBinding",
+        },
+        {
+          name: "AgentModuleWorkflow",
+          kind: "native",
+          nativeKind: "workflow",
+          module: "../workflow.ts",
+          exportName: "default",
+        },
+      ] as const;
+      for (const target of [{}, { framework: undefined }, { vitest: true }] as const) {
+        const code = makeEffectVirtualEntry(native, stack, { ...target, root })("./worker.ts");
+        expect(code).toContain(
+          'export { "Dashboard" as "DashboardAgent" } from "/fixture/project/agent.ts";',
+        );
+        expect(code).toContain(
+          'export { "DynamicWorkflowBinding" as "DynamicWorkflowBinding" } from "@cloudflare/dynamic-workflows";',
+        );
+        expect(code).toContain(
+          'export { "default" as "AgentModuleWorkflow" } from "/fixture/workflow.ts";',
+        );
+        expect(code).not.toContain('DurableObjectBridge("DashboardAgent")');
+        expect(code).not.toContain('WorkflowBridgeFn("AgentModuleWorkflow")');
+        expect(code).not.toContain('meta, "DynamicWorkflowBinding"');
+      }
+    }),
+    localWebsite,
+  );
+
+  devTest(
     "rejects a missing default function and a wrapper that returns a non-class value at evaluation",
     Effect.sync(() => {
       const entryWrapper = "./bad-wrapper.ts";
@@ -326,6 +372,7 @@ describe("Website.Vite build output", () => {
       expect(code).toMatch(/export \{[^}]*\bNativeEngine\b[^}]*\}/);
       expect(code).toMatch(/export \{[^}]*\bViteApi\b[^}]*\}/);
       expect(code).toContain('"vite-alias"');
+      expect(code).toMatch(/export \{[^}]*\bNativeViteApi\b[^}]*\}/);
       expect(code).toContain("x-entry-wrapper");
     }),
     { tags: ["provider:cloudflare", "provider:cloudflare:website", "local"], timeout: 90_000 },

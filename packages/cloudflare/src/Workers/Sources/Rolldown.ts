@@ -171,10 +171,10 @@ const withRulesHint = (error: Bundle.BundleError): Bundle.BundleError => {
 const TEXT_EXTENSIONS =
   /^\.(md|markdown|mdx|csv|tsv|ya?ml|toml|ini|xml|svg|graphql|gql|glsl|wgsl|vert|frag|prompt)$/;
 
-const resolveWrapperPath = (entryWrapper: string | undefined, cwd: string) =>
-  entryWrapper?.startsWith("./") || entryWrapper?.startsWith("../")
-    ? path.resolve(cwd, entryWrapper)
-    : entryWrapper;
+const resolveModuleSpecifier = (specifier: string, cwd: string) =>
+  specifier.startsWith("./") || specifier.startsWith("../")
+    ? path.resolve(cwd, specifier)
+    : specifier;
 
 export const WorkerBundle = Shared.makeWorkerBundle<WorkerBundleOptions, AdditionalModuleRule>({
   // Loaded lazily so importing the Cloudflare provider (or the CLI, whose
@@ -186,14 +186,12 @@ export const WorkerBundle = Shared.makeWorkerBundle<WorkerBundleOptions, Additio
     options.entry.kind === "vitest"
       ? makeEffectVirtualEntry(options.entry.exports, options.stack, {
           vitest: true,
-          entryWrapper: resolveWrapperPath(
-            options.entry.entryWrapper,
-            options.entry.root ?? initialCwd,
-          ),
+          entryWrapper: options.entry.entryWrapper,
+          root: options.entry.root,
         })
       : options.entry.kind === "effect"
         ? makeEffectVirtualEntry(describeEffectExports(options.entry.exports), options.stack, {
-            entryWrapper: resolveWrapperPath(options.entry.entryWrapper, initialCwd),
+            entryWrapper: options.entry.entryWrapper,
           })
         : undefined,
   moduleRules: (options, main) =>
@@ -258,6 +256,7 @@ const vitestRpcPrototype = `const withRpcPrototype = (Bridge) => {
 export type EffectEntryExport = { readonly name: string } & (
   | { readonly kind: "durableObject" | "entrypoint" | "workflow" }
   | { readonly kind: "sqlMigrations"; readonly snapshot: SqlMigrationSnapshot }
+  | Extract<WorkerExport, { kind: "native" }>
 );
 
 export const describeEffectExports = (
@@ -267,6 +266,8 @@ export const describeEffectExports = (
   for (const [name, entry] of Object.entries(exports)) {
     if (entry.kind === "entrypoint" || isDurableObjectExport(entry) || isWorkflowExport(entry)) {
       description.push({ name, kind: entry.kind });
+    } else if (entry.kind === "native") {
+      description.push({ ...entry, name });
     } else if (entry.kind === "sqlMigrations") {
       description.push({ name, kind: entry.kind, snapshot: entry.snapshot });
     }
@@ -277,7 +278,7 @@ export const describeEffectExports = (
 export const makeEffectVirtualEntry = (
   exports: readonly EffectEntryExport[],
   stack: { name: string; stage: string },
-  options?: { entryWrapper?: string } & (
+  options?: { entryWrapper?: string; root?: string } & (
     | { framework: string | undefined }
     | { vitest: true }
     | { framework?: never; vitest?: never }
@@ -288,6 +289,8 @@ export const makeEffectVirtualEntry = (
   const doClasses: string[] = [];
   const entrypoints: string[] = [];
   const wfClasses: string[] = [];
+  const nativeClasses: string[] = [];
+  const root = options?.root ?? initialCwd;
   const migrations: Record<string, SqlMigrationSnapshot> = {};
   for (const entry of exports) {
     if (entry.kind === "durableObject") {
@@ -298,12 +301,19 @@ export const makeEffectVirtualEntry = (
       wfClasses.push(entry.name);
     } else if (entry.kind === "sqlMigrations") {
       migrations[entry.name] = entry.snapshot;
+    } else if (entry.kind === "native") {
+      nativeClasses.push(
+        `export { ${JSON.stringify(entry.exportName)} as ${JSON.stringify(entry.name)} } from ${JSON.stringify(resolveModuleSpecifier(entry.module, root))};`,
+      );
     }
   }
   const hasMigrations = Object.keys(migrations).length > 0;
   const hasDoClasses = doClasses.length > 0;
   const hasWfClasses = wfClasses.length > 0;
-  const entryWrapper = options?.entryWrapper;
+  const entryWrapper =
+    options?.entryWrapper === undefined || vite !== undefined
+      ? options?.entryWrapper
+      : resolveModuleSpecifier(options.entryWrapper, root);
   const bridge = "makeWorkerBridge(WorkerEntrypoint, meta)";
   const worker = entryWrapper === undefined ? bridge : `wrap(${bridge})`;
   return (importPath: string) => `
@@ -362,8 +372,9 @@ ${
     vitest ? `withRpcPrototype(${worker})` : vite === undefined ? worker : `withRpcProxy(${worker})`
   };
 
-// Export bridges for named entrypoints, Durable Objects and Workflows.
+// Export hosted classes. Native exports keep their original prototypes.
 ${[
+  ...nativeClasses,
   ...entrypoints.map((name, i) => {
     const base = `makeWorkerBridge(WorkerEntrypoint, meta, ${JSON.stringify(name)})`;
     return exportClass(
