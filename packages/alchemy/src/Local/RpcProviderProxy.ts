@@ -11,6 +11,7 @@ import { AlchemyContext } from "../AlchemyContext.ts";
 import type { ProviderService } from "../Provider.ts";
 import type { ResourceLike } from "../Resource.ts";
 import { Stack } from "../Stack.ts";
+import { moduleExtension } from "../Util/Node.ts";
 import { sha256 } from "../Util/sha256.ts";
 import { ProviderSessionConfig } from "./ProviderSessionConfig.ts";
 import { unwrapRpcHandlers } from "./RpcSerialization.ts";
@@ -82,6 +83,12 @@ export class RpcProviderProxy extends Context.Service<
 >()("alchemy/Local/RpcProviderProxy") {}
 
 export const SPAWNER_URL_ENV_KEY = "ALCHEMY_RPC_SPAWNER_URL" as const;
+
+/** The sibling sidecar entry for the current source or compiled installation. */
+export const SIDECAR_ENTRY_URL = new URL(
+  `./Sidecar${moduleExtension(import.meta.url)}`,
+  import.meta.url,
+).href;
 
 interface ClientSession {
   readonly rpc: RpcStub<RpcProxyApi>;
