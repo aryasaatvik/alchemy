@@ -14,6 +14,8 @@ import { createServer } from "vite";
 const { test } = Test.make({ providers: Cloudflare.providers(), dev: true });
 const main = "./test/Cloudflare/Workers/fixtures/vitest-bundle/worker.ts";
 const compatibility = { date: "2026-07-28", flags: ["nodejs_compat"] };
+const receiptClass = "ConfiguredReceiptClass";
+const define = { __RECEIPT_CLASS__: JSON.stringify(receiptClass) };
 const workflowRun = Schema.Struct({
   id: Schema.String,
   status: Schema.Struct({ status: Schema.String, output: Schema.optional(Schema.String) }),
@@ -31,11 +33,13 @@ test.provider(
         Effect.tryPromise(() =>
           createServer({
             configFile: false,
+            define,
             plugins: [
               workerBundle({
                 main,
                 stack: { name: "vitest-bundle", stage: "test" },
                 compatibility,
+                build: { input: { transform: { define } } },
               }),
             ],
             server: { middlewareMode: true, watch: null, ws: false },
@@ -63,7 +67,7 @@ test.provider(
           bundle: false,
           compatibility,
           env: {
-            Receipt: Cloudflare.DurableObject("Receipt", { className: "ReceiptClass" }),
+            Receipt: Cloudflare.DurableObject("Receipt", { className: receiptClass }),
             Greeting: Cloudflare.Workflow<{ name: string }>("Greeting"),
           },
         }),

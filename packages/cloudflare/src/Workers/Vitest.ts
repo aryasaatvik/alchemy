@@ -1,5 +1,4 @@
 import { realpathSync } from "node:fs";
-import { pathToFileURL } from "node:url";
 import { makeEntrypointLayer } from "alchemy/Runtime";
 import { Self } from "alchemy/Self";
 import { StackContext } from "alchemy/StackContext";
@@ -8,7 +7,12 @@ import { PlatformServices } from "alchemy/Util/PlatformServices";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import path from "pathe";
-import type { Plugin } from "vite";
+import {
+  isRunnableDevEnvironment,
+  type EnvironmentOptions,
+  type Plugin,
+  type ViteDevServer,
+} from "vite";
 import {
   describeEffectExports,
   WorkerBundle,
@@ -36,8 +40,18 @@ export interface WorkerBundlePluginOptions {
   readonly exports?: readonly EffectEntryExport[];
 }
 
-const readWorker = async (main: string, stack: WorkerBundlePluginOptions["stack"]) => {
-  const { default: entrypoint } = await import(pathToFileURL(main).href);
+const declarationEnvironment = "alchemyWorkerDeclaration";
+
+const readWorker = async (
+  server: ViteDevServer | undefined,
+  main: string,
+  stack: WorkerBundlePluginOptions["stack"],
+) => {
+  const environment = server?.environments[declarationEnvironment];
+  if (!environment || !isRunnableDevEnvironment(environment)) {
+    throw new Error("Effect Worker export derivation requires a runnable Vite dev environment");
+  }
+  const { default: entrypoint } = await environment.runner.import(main);
   // This is the same declaration build that fills Worker.Props.exports in
   // a plan. The stack is an in-memory registry of declarations and bindings.
   return Effect.runPromise(
@@ -75,10 +89,12 @@ const readWorker = async (main: string, stack: WorkerBundlePluginOptions["stack"
  * Vitest pool. The generated entry includes the default Worker bridge,
  * hosted Durable Objects and Workflows, and embedded SQL migrations.
  *
- * The plugin evaluates the default Worker's declaration with the stack
- * identity, local platform services and process configuration. Alchemy
- * supplies no resource providers or state store. Configure test bindings
- * in the pool. Use `exports` if the host process cannot evaluate the declaration.
+ * The plugin loads the default Worker's declaration in a Node-side Vite
+ * environment using the project's Vite resolution and defines. It evaluates
+ * the declaration with the stack identity, local platform services and
+ * process configuration. Alchemy supplies no resource providers or state
+ * store. Configure test bindings in the pool. Use `exports` if the host
+ * process cannot evaluate the declaration.
  * Restart Vitest after changing the declaration or its SQL migrations.
  *
  * ### Configuring the Workers Pool
@@ -111,19 +127,54 @@ const readWorker = async (main: string, stack: WorkerBundlePluginOptions["stack"
  */
 export const workerBundle = (options: WorkerBundlePluginOptions): Plugin => {
   let main: string;
+  let server: ViteDevServer | undefined;
+  let projectDefines: EnvironmentOptions["define"];
+  let declarationResolve: EnvironmentOptions["resolve"];
   return {
     name: "alchemy:workers-vitest-bundle",
     enforce: "pre",
+    config: {
+      order: "pre",
+      handler(config) {
+        if (options.exports !== undefined) return;
+        projectDefines = { ...config.define };
+        return {
+          environments: { [declarationEnvironment]: { consumer: "server" } },
+        };
+      },
+    },
+    configEnvironment: {
+      order: "post",
+      handler(name, config) {
+        if (name === declarationEnvironment) declarationResolve = { ...config.resolve };
+      },
+    },
     configResolved(config) {
       const entry = path.resolve(config.root, options.main);
       main = path.normalize(config.resolve.preserveSymlinks ? entry : realpathSync(entry));
+      const declaration = config.environments[declarationEnvironment];
+      if (
+        declaration &&
+        config.plugins.some((p) => p.name === "vitest:environments-module-runner")
+      ) {
+        // Vitest inlines dependencies for its own runner and moves global defines
+        // into the test sandbox. Restore the project's Node-side settings here.
+        declaration.resolve.external = declarationResolve?.external ?? [];
+        declaration.resolve.noExternal = declarationResolve?.noExternal ?? [];
+        declaration.define = { ...projectDefines, ...declaration.define };
+      }
+    },
+    configureServer(vite) {
+      server = vite;
     },
     async load(id) {
+      // The declaration runner must transform the source instead of loading this bundle.
+      if (this.environment.name === declarationEnvironment) return;
       if (path.normalize(id) !== main) return;
 
       const worker =
         options.exports === undefined
-          ? await readWorker(main, options.stack).catch((cause) => {
+          ? await readWorker(server, main, options.stack).catch((cause) => {
               throw new Error(
                 `Cannot derive Effect Worker exports for ${main}. Supply the exports option if this Worker needs custom construction services.`,
                 { cause },
