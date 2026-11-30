@@ -20,6 +20,7 @@ export const DEFAULT_DEV_PORT = 1337;
 
 /** Plain-data configuration transferred from the provider to a Vite child. */
 export interface ViteChildConfig {
+  effectEntry?: ViteEffectEntry;
   rootDir: string;
   publicUrl: string;
   accountId: string;

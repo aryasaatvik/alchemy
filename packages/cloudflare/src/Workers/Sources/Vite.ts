@@ -101,6 +101,7 @@ export const viteDev = (
   pluginOptions: CloudflareVitePluginOptions,
   serverOptions: vite.ServerOptions,
   mode?: string,
+  effectEntry?: ViteEffectEntry,
 ) =>
   Effect.gen(function* () {
     yield* Effect.sync(() => {
@@ -126,11 +127,20 @@ export const viteDev = (
     return yield* Effect.acquireRelease(
       Effect.flatMap(Effect.context<never>(), (context) =>
         Effect.promise(async () => {
+          const options =
+            effectEntry === undefined
+              ? pluginOptions
+              : { ...pluginOptions, main: VITE_EFFECT_ENTRY };
           const devServer = await vite.createServer({
             root: rootDir,
             mode,
             define: getDefine(env),
-            plugins: [cloudflare(pluginOptions)],
+            plugins: [
+              ...(effectEntry
+                ? [viteEffectEntryPlugin(effectEntry, options.viteEnvironments)]
+                : []),
+              cloudflare(options),
+            ],
             server,
             customLogger: makeViteLogger(context),
           });
@@ -489,6 +499,7 @@ export const makeViteSource = (vite: ViteOptions, main?: string | null): SourceP
         },
         { port: 0 },
         vite.mode,
+        describeEntry(ctx),
       );
       return {
         mode: "server",
