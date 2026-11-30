@@ -1266,6 +1266,8 @@ export interface ViteOptions {
    * ```
    */
   main?: string;
+  /** Override the framework server entry for a Vite Worker with an Effect implementation. */
+  serverEntry?: string;
   /**
    * Root directory passed to Vite's `root` option.
    * Defaults to the current working directory (`process.cwd()`).
