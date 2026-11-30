@@ -13,9 +13,11 @@ import {
   shouldObserveWorkerRoutes,
   stateCustomDomains,
   stateWorkerDomain,
+  workerEntrypointExports,
 } from "@alchemy.run/cloudflare/Workers/WorkerProvider";
 import { describe, expect, test } from "@alchemy.run/test";
 import { deepEqual } from "alchemy/Diff";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
 
@@ -23,6 +25,41 @@ describe(
   "WorkerProvider",
   { tags: ["unit", "provider:cloudflare", "provider:cloudflare:worker", "local"] },
   () => {
+    describe("named entrypoint upload metadata", () => {
+      const declared = {
+        PreviewRenderer: { kind: "entrypoint", shape: {}, services: Context.empty() },
+        "renderer-alias": { kind: "entrypoint", shape: {}, services: Context.empty() },
+      } as const;
+
+      test("includes Effect exports and applies configured cache settings", () => {
+        const exports = Effect.runSync(
+          workerEntrypointExports(
+            "preview",
+            {
+              PreviewRenderer: { cache: { enabled: false } },
+              default: { cache: { enabled: true } },
+            },
+            ["PreviewBrowserPool"],
+            declared,
+          ),
+        );
+        expect(exports).toEqual({
+          PreviewRenderer: { type: "worker", cache: { enabled: false } },
+          "renderer-alias": { type: "worker", cache: undefined },
+          default: { type: "worker", cache: { enabled: true } },
+        });
+      });
+
+      test("rejects an entrypoint name already used by a Durable Object", () => {
+        const result = Effect.runSync(
+          Effect.result(
+            workerEntrypointExports("preview", undefined, ["PreviewRenderer"], declared),
+          ),
+        );
+        expect(Result.isFailure(result) && result.failure._tag).toBe("InvalidWorkerEntrypoints");
+      });
+    });
+
     describe("normalizeStateDomains", () => {
       // Worker state has gone through three generations: <= beta.44 stored each
       // custom domain as a `{ id, hostname, zoneId }` object; beta.45 – beta.57

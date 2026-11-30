@@ -9,6 +9,7 @@ import * as Schedule from "effect/Schedule";
 import * as pathe from "pathe";
 import EntrypointPropsWorker from "./fixtures/entrypoint-props/effect-worker.ts";
 import { AsyncEntrypointPropsWorker } from "./fixtures/entrypoint-props/stack.ts";
+import NamedWorker from "./fixtures/vitest-bundle/named-worker.ts";
 import type { Api } from "./fixtures/worker-entrypoint-binding/entrypoint-target-worker.ts";
 
 // `dev: true` runs local providers behind the RPC sidecar proxy by default,
@@ -161,4 +162,58 @@ test.provider(
     tags: ["provider:cloudflare", "provider:cloudflare:worker", "local"],
     timeout: 180_000,
   },
+);
+
+test.provider(
+  "a Rolldown Effect Worker serves named RPC with request services beside fetch and Durable Objects",
+  (stack) =>
+    Effect.gen(function* () {
+      yield* stack.destroy();
+      const { caller, target } = yield* stack.deploy(
+        Effect.gen(function* () {
+          const target = yield* NamedWorker;
+          const caller = yield* Cloudflare.Worker("NamedEffectCaller", {
+            main: pathe.resolve(import.meta.dirname, "fixtures/vitest-bundle/named-caller.mjs"),
+            env: {
+              RENDERER: Cloudflare.WorkerEntrypoint(target, {
+                entrypoint: "PreviewRenderer",
+                props: { documentHeight: 720 },
+              }),
+            },
+          });
+          return { caller, target };
+        }),
+      );
+
+      expect(yield* getTextReady(target.url!)).toBe("TemplatePreview: 137,80,78,71");
+      const call = (search = "") => `${caller.url}/${search}`;
+      expect(JSON.parse(yield* getTextReady(call()))).toEqual({
+        ok: false,
+        status: 400,
+        message: "URL is required",
+      });
+      for (const url of ["https://preview.test/one", "https://preview.test/two"]) {
+        expect(JSON.parse(yield* getTextReady(call(`?url=${url}`)))).toEqual({
+          ok: true,
+          value: {
+            png: [137, 80, 78, 71],
+            width: 640,
+            height: 480,
+            documentHeight: 720,
+            settled: true,
+          },
+        });
+      }
+      for (const [query, message] of [
+        ["?url=defect", "unexpected renderer defect"],
+        ["?method=fail", "renderer failed"],
+        ["?method=missing", 'Method "missing" not found'],
+        ["?method=label", 'Method "label" not found'],
+      ]) {
+        const response = yield* HttpClient.get(call(query));
+        expect(response.status).toBe(502);
+        expect(yield* response.text).toContain(message);
+      }
+    }).pipe(Effect.ensuring(stack.destroy().pipe(Effect.orDie))),
+  { tags: ["provider:cloudflare", "provider:cloudflare:worker", "local"], timeout: 90_000 },
 );

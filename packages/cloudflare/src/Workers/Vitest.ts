@@ -89,7 +89,7 @@ const readWorker = async (
 /**
  * Serve Alchemy's generated Effect Worker module to the Cloudflare Workers
  * Vitest pool. The generated entry includes the default Worker bridge,
- * hosted Durable Objects and Workflows, and embedded SQL migrations.
+ * named RPC entrypoints, hosted Durable Objects and Workflows, and embedded SQL migrations.
  *
  * The plugin loads the default Worker's declaration in a Node-side Vite
  * environment using the project's Vite resolution and defines. It evaluates
@@ -98,6 +98,9 @@ const readWorker = async (
  * store. Configure test bindings in the pool. Use `exports` if the host
  * process cannot evaluate the declaration.
  * Restart Vitest after changing the declaration or its SQL migrations.
+ * The Workers pool scans the original source for named exports. List
+ * names declared with `Cloudflare.Entrypoint` in the pool's
+ * `additionalExports` option to expose them to service bindings and loopbacks.
  *
  * ### Configuring the Workers Pool
  * **Example:** vitest.config.ts with an Effect Worker
@@ -114,6 +117,7 @@ const readWorker = async (
  *     workerBundle({ main, stack: { name: "my-app", stage: "test" }, compatibility }),
  *     cloudflareTest({
  *       main,
+ *       additionalExports: { Api: "WorkerEntrypoint" },
  *       miniflare: {
  *         compatibilityDate: compatibility.date,
  *         compatibilityFlags: compatibility.flags,

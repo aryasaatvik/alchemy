@@ -126,6 +126,8 @@ describe("Effect Worker entry generator", () => {
   const exports = [
     { name: "Counter", kind: "durableObject" },
     { name: "Delivery", kind: "workflow" },
+    { name: "PreviewRenderer", kind: "entrypoint" },
+    { name: "preview-renderer", kind: "entrypoint" },
   ] as const;
 
   devTest(
@@ -146,7 +148,13 @@ describe("Effect Worker entry generator", () => {
         "export default withRpcPrototype(wrap(makeWorkerBridge(WorkerEntrypoint, meta)))",
       );
       expect(rolldown).toContain("export default wrap(makeWorkerBridge(WorkerEntrypoint, meta))");
+      const named = 'makeWorkerBridge(WorkerEntrypoint, meta, "PreviewRenderer")';
+      expect(vite).toContain(`export class PreviewRenderer extends withRpcProxy(${named}) {}`);
+      expect(vitest).toContain(`export const PreviewRenderer = withRpcPrototype(${named});`);
+      expect(rolldown).toContain(`export class PreviewRenderer extends ${named} {}`);
       for (const code of [vite, vitest, rolldown]) {
+        expect(code).toContain('export { WorkerEntrypointClass1 as "preview-renderer" };');
+        expect(code).toContain('makeWorkerBridge(WorkerEntrypoint, meta, "preview-renderer")');
         expect(code.match(/wrap\(/g)).toHaveLength(1);
         expect(code).toContain('DurableObjectBridge("Counter")');
         expect(code).toContain('WorkflowBridgeFn("Delivery")');
@@ -316,6 +324,8 @@ describe("Website.Vite build output", () => {
       const code = typeof content === "string" ? content : new TextDecoder().decode(content);
       expect(code).toMatch(/export \{[^}]*\bReceipt\b[^}]*\}/);
       expect(code).toMatch(/export \{[^}]*\bNativeEngine\b[^}]*\}/);
+      expect(code).toMatch(/export \{[^}]*\bViteApi\b[^}]*\}/);
+      expect(code).toContain('"vite-alias"');
       expect(code).toContain("x-entry-wrapper");
     }),
     { tags: ["provider:cloudflare", "provider:cloudflare:website", "local"], timeout: 90_000 },

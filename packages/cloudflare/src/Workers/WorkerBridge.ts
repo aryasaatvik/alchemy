@@ -81,9 +81,11 @@ export const makeWorkerBridge = (
     entrypoint,
     framework,
   }: { stack: { name: string; stage: string }; entrypoint: any; framework?: FrameworkHandler },
+  exportName?: string,
 ) =>
   makeWorkerdWorkerBridge<WorkerRuntimeContext>(Base, {
     entrypoint,
+    exportName,
     stack,
     buildOptions:
       framework === undefined
@@ -101,7 +103,7 @@ export const makeWorkerBridge = (
                 }),
               ),
           },
-    ...(framework === undefined
+    ...(framework === undefined || exportName !== undefined
       ? {}
       : {
           fetchFallback: (
@@ -110,7 +112,7 @@ export const makeWorkerBridge = (
             ctx: cf.ExecutionContext,
           ) => frameworkFetch(framework, request, env, ctx),
         }),
-    handlers: ExportedHandlerMethods,
+    handlers: exportName === undefined ? ExportedHandlerMethods : [],
     services: (ctx, env, built) =>
       Layer.mergeAll(
         Layer.succeed(WorkerExecutionContext, fromExecutionContext(ctx as any, env)),

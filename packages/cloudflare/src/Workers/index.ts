@@ -47,5 +47,6 @@ export * from "./WorkerAccess.ts";
 export * from "./WorkerBinding.ts";
 export * from "./WorkerBridge.ts";
 export * from "./WorkerEntrypoint.ts";
+export * from "./Entrypoint.ts";
 export * from "./WorkerLoader.ts";
 export * from "./WorkerProvider.ts";

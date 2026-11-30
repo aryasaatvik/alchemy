@@ -55,6 +55,25 @@ const makeConnectHandler =
       ? handler(fromWorkerdSocket(event.input as cf.Socket))
       : undefined;
 
+/** Keep init services while letting the bridge supply request-local services. */
+export const captureWorkerServices = (
+  services: Context.Context<never>,
+  eventServices: ReadonlyArray<Context.Key<any, any>> = [],
+) =>
+  services.pipe(
+    Context.omit(
+      ConfigProvider.ConfigProvider,
+      EventLifetime,
+      Layer.CurrentMemoMap,
+      Logger.CurrentLoggers,
+      RuntimeContext,
+      Scope.Scope,
+      Tracer.ParentSpan,
+      Tracer.Tracer,
+      ...eventServices,
+    ),
+  );
+
 export interface WorkerRuntimeContext extends FunctionContext {
   export(name: string, value: any): Effect.Effect<void>;
   shape: () => Record<string, any>;
@@ -65,7 +84,7 @@ export const makeWorkerRuntimeContext = (
   options: WorkerRuntimeContextOptions,
 ): WorkerRuntimeContext => {
   const listeners: Effect.Effect<FunctionListener>[] = [];
-  const exports: Record<string, WorkerExportLike> = {};
+  const exports: Record<string, WorkerExportLike> = Object.create(null);
   const env: Record<string, any> = {};
   let userShape: Record<string, unknown> | undefined;
 
@@ -119,18 +138,9 @@ export const makeWorkerRuntimeContext = (
         // supplies per event. During plan, Init's `ConfigProvider` is
         // Platform's config interceptor; handlers always read config through
         // the bridge's runtime provider.
-        const services = (yield* Effect.context<never>()).pipe(
-          Context.omit(
-            ConfigProvider.ConfigProvider,
-            EventLifetime,
-            Layer.CurrentMemoMap,
-            Logger.CurrentLoggers,
-            RuntimeContext,
-            Scope.Scope,
-            Tracer.ParentSpan,
-            Tracer.Tracer,
-            ...(options.eventServices ?? []),
-          ),
+        const services = captureWorkerServices(
+          yield* Effect.context<never>(),
+          options.eventServices,
         );
         const withServices =
           (listener: FunctionListener): FunctionListener =>
