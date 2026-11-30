@@ -11,7 +11,7 @@ import type * as Scope from "effect/Scope";
 import { ConfigError, SystemError } from "../RuntimeError.shared.ts";
 import type { Config } from "./Config.ts";
 import { serializeConfig } from "./internal/config.serialize.ts";
-import * as workerd from "./internal/workerd.ts";
+import type * as WorkerdPackage from "./internal/workerd.ts";
 
 export interface WorkerdPorts {
   [socket: string]: number;
@@ -144,6 +144,7 @@ const withV8Flags = (config: Config, flags: Array<string>): Config =>
   flags.length === 0 ? config : { ...config, v8Flags: [...flags, ...(config.v8Flags ?? [])] };
 
 const make = (
+  workerd: typeof WorkerdPackage,
   fs: FileSystem.FileSystem,
   spawn: (
     command: string,
@@ -325,8 +326,8 @@ const externalEnv = (extra: Record<string, string> | undefined) => {
   return { ...env, ...extra };
 };
 
-const makeBun = (fs: FileSystem.FileSystem) =>
-  make(fs, (command, args, config, configuredAddresses, env) =>
+const makeBun = (workerd: typeof WorkerdPackage, fs: FileSystem.FileSystem) =>
+  make(workerd, fs, (command, args, config, configuredAddresses, env) =>
     // `Bun.spawn` throws when the binary is missing or not executable; type
     // it like the Node path so a failed start (or restart) is reported.
     Effect.try({
@@ -416,8 +417,8 @@ const makeBun = (fs: FileSystem.FileSystem) =>
     ),
   );
 
-const makeNode = (fs: FileSystem.FileSystem) =>
-  make(fs, (command, args, config, configuredAddresses, env) => {
+const makeNode = (workerd: typeof WorkerdPackage, fs: FileSystem.FileSystem) =>
+  make(workerd, fs, (command, args, config, configuredAddresses, env) => {
     const stderrTail = makeTail();
     let startupStderr: Array<Buffer> | undefined = [];
     return Effect.try({
@@ -585,9 +586,12 @@ export const WorkerdLive = Layer.effect(
   Workerd,
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
+    // The npm package resolves the host binary at module evaluation. Worker's
+    // module runner can import the service definition without loading it.
+    const workerd = yield* Effect.promise(() => import("./internal/workerd.ts"));
     return typeof globalThis.Bun !== "undefined" && process.platform !== "win32"
-      ? makeBun(fs)
-      : makeNode(fs);
+      ? makeBun(workerd, fs)
+      : makeNode(workerd, fs);
   }),
 );
 

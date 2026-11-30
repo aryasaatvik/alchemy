@@ -18,16 +18,12 @@ import { LocalEdgeLive } from "./Workers/LocalEdge.ts";
  * Cloudflare local provider is registered in; the dev sidecar imports it on
  * first use (see `Local/Sidecar.ts`).
  */
-export const LOCAL_PROVIDERS_URL = import.meta.resolve(
-  // `import.meta.resolve(<string>)` is a runtime API — TypeScript's
-  // `rewriteRelativeImportExtensions` does NOT touch the string literal, so
-  // we have to pick the right extension ourselves. `import.meta.url` reflects
-  // the actual on-disk extension of *this* file (`.ts` when loaded from
-  // `src/` under Bun or vitest, `.js` when loaded from the compiled `lib/`
-  // under Node), which is exactly the signal we need.
+// Use the actual sibling extension (Bun/checkout .ts, compiled Node .js).
+// This is a relative file URL, so it needs no host package resolver.
+export const LOCAL_PROVIDERS_URL = new URL(
   `./Local${moduleExtension(import.meta.url)}`,
   import.meta.url,
-);
+).href;
 
 export class LocalRuntimeState extends Context.Service<
   LocalRuntimeState,
