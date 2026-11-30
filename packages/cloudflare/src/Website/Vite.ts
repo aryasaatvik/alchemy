@@ -30,7 +30,9 @@ export interface ViteProps<Bindings extends WorkerBindingProps = {}>
   assets?: AssetsConfig;
 }
 
-type ViteEffectProps = InputProps<ViteProps & { main: string }>;
+type ViteEffectProps = InputProps<
+  Omit<ViteProps, "script" | "source"> & { main: string; script?: never; source?: never }
+>;
 
 /**
  * A Cloudflare Worker deployed from a Vite project.
@@ -428,25 +430,38 @@ export const Vite: {
   impl?: Effect.Effect<WorkerShape, ConfigError>,
 ) => {
   const propsFor = <R>(
+    id: string,
     propsEff:
       | InputProps<ViteProps>
       | Effect.Effect<InputProps<ViteProps>, ConfigError, R>
       | undefined,
     effect: boolean,
-  ) =>
-    Effect.map(Effect.isEffect(propsEff) ? propsEff : Effect.succeed(propsEff), (props) => ({
-      ...props,
-      main: effect ? props?.main : null,
-      vite: {
-        main: effect ? undefined : props?.main,
-        ...(effect && { serverEntry: props?.serverEntry }),
-        prerenderWorker: props?.prerenderWorker,
-        rootDir: props?.rootDir,
-        mode: props?.mode,
-        memo: props?.memo,
-        viteEnvironments: props?.viteEnvironments,
-      },
-    }));
+  ) => {
+    const validate = (props: InputProps<ViteProps> | undefined) => {
+      if (effect && (props?.script !== undefined || props?.source !== undefined)) {
+        throw new Error(
+          `Website.Vite "${id}" cannot combine an Effect implementation with script or source`,
+        );
+      }
+    };
+    if (!Effect.isEffect(propsEff)) validate(propsEff);
+    return Effect.map(Effect.isEffect(propsEff) ? propsEff : Effect.succeed(propsEff), (props) => {
+      validate(props);
+      return {
+        ...props,
+        main: effect ? props?.main : null,
+        vite: {
+          main: effect ? undefined : props?.main,
+          ...(effect && { serverEntry: props?.serverEntry }),
+          prerenderWorker: props?.prerenderWorker,
+          rootDir: props?.rootDir,
+          mode: props?.mode,
+          memo: props?.memo,
+          viteEnvironments: props?.viteEnvironments,
+        },
+      };
+    });
+  };
 
   const providePlanFramework = (impl: Effect.Effect<WorkerShape, ConfigError>) =>
     globalThis.__ALCHEMY_RUNTIME__
@@ -460,11 +475,11 @@ export const Vite: {
       impl?: Effect.Effect<WorkerShape, ConfigError>,
     ) =>
       impl === undefined
-        ? effectClass(Worker(id, propsFor(propsEff, false)))
-        : Worker<unknown>()(id, propsFor(propsEff, true), providePlanFramework(impl));
+        ? effectClass(Worker(id, propsFor(id, propsEff, false)))
+        : Worker<unknown>()(id, propsFor(id, propsEff, true), providePlanFramework(impl));
   }
 
   return impl === undefined
-    ? Worker(id, propsFor(propsEff, false))
-    : Worker(id, propsFor(propsEff, true), providePlanFramework(impl));
+    ? Worker(id, propsFor(id, propsEff, false))
+    : Worker(id, propsFor(id, propsEff, true), providePlanFramework(impl));
 }) as any;

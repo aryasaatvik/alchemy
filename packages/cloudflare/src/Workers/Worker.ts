@@ -1277,7 +1277,11 @@ export interface ViteOptions {
    * ```
    */
   main?: string;
-  /** Override the framework server entry for a Vite Worker with an Effect implementation. */
+  /**
+   * Override the framework server entry for a Vite Worker with an Effect implementation.
+   * Vite tries paths relative to `rootDir`, including extensionless paths such as
+   * `src/server`, before resolving a bare specifier. Virtual module ids go directly to Vite.
+   */
   serverEntry?: string;
   /**
    * Root directory passed to Vite's `root` option.
