@@ -71,6 +71,7 @@ test.provider(
           compatibility,
           env: {
             Receipt: Cloudflare.DurableObject("Receipt", { className: receiptClass }),
+            INLINE_RECEIPT: Cloudflare.DurableObject("InlineReceipt"),
             Greeting: Cloudflare.Workflow<{ name: string }>("Greeting"),
           },
         }),
@@ -83,6 +84,10 @@ test.provider(
       expect(yield* Effect.flatMap(get("/"), (res) => res.text)).toBe("effect fetch");
       expect(yield* Effect.flatMap(get("/receipt"), (res) => res.text)).toBe(
         "effect durable object",
+      );
+
+      expect(yield* Effect.flatMap(get("/inline"), (res) => res.text)).toBe(
+        "inline durable object",
       );
 
       const readRun = (resource: string) =>

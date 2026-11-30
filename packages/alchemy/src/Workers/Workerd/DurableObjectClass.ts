@@ -203,19 +203,16 @@ export const makeDurableObjectClass = <
       // this is an in-line, async only class (no implementation, props only)
       return engine.external(namespace, args[1] as ClassProps | undefined);
     } else if (Effect.isEffect(propsOrImpl)) {
-      // inline Effect class
+      // inline Effect class. `make` registers the binding; the untagged
+      // inline form can return the shape directly from its init.
       return effectClass(
-        Effect.tap(
-          binding(
-            undefined,
-            (classProps as { transferredFrom?: unknown } | undefined)?.transferredFrom,
-            classProps?.errors,
+        make(
+          Effect.map(propsOrImpl as Effect.Effect<unknown, never, any>, (shape) =>
+            Effect.isEffect(shape) ? shape : Effect.succeed(shape),
           ),
-          () =>
-            make(propsOrImpl as any).pipe(
-              // everything is lazy, so this should build a proper mock
-              Effect.provideService(engine.state, engine.planState()),
-            ),
+        ).pipe(
+          // everything is lazy, so this should build a proper mock
+          Effect.provideService(engine.state, engine.planState()),
         ),
       );
     } else {
