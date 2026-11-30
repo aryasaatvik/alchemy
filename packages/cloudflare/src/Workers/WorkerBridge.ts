@@ -15,6 +15,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { runtimeIdentityLayer } from "../CloudflareEnvironmentService.ts";
 import { Framework } from "../Website/Framework.ts";
+import { registerNativeBuild } from "./runEffect.ts";
 import {
   ExportedHandlerMethods,
   WorkerExecutionContext,
@@ -113,6 +114,7 @@ export const makeWorkerBridge = (
           ) => frameworkFetch(framework, request, env, ctx),
         }),
     handlers: exportName === undefined ? ExportedHandlerMethods : [],
+    ...(exportName === undefined ? { onBuild: registerNativeBuild } : {}),
     services: (ctx, env, built) =>
       Layer.mergeAll(
         Layer.succeed(WorkerExecutionContext, fromExecutionContext(ctx as any, env)),

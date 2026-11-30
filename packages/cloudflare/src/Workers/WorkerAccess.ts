@@ -155,7 +155,7 @@ export const DEV_ACCESS_ENV_KEY = "ALCHEMY_DEV_ACCESS";
  */
 export const resolveAccessContext = (
   ctx: cf.ExecutionContext,
-  env: Record<string, unknown> | undefined,
+  env: object | undefined,
 ): WorkerExecutionContextAccess | undefined => {
   // Deployed behind Access: workerd populates ctx.access natively.
   const native = (ctx as cf.ExecutionContext & { access?: RawAccessContext }).access;
@@ -164,7 +164,7 @@ export const resolveAccessContext = (
   }
   // Local dev: the Worker's `dev.access` config is lowered into an env
   // binding; absent config simulates an unauthenticated request.
-  const dev = env?.[DEV_ACCESS_ENV_KEY] as
+  const dev = (env && Reflect.get(env, DEV_ACCESS_ENV_KEY)) as
     | { aud?: string; identity?: WorkerAccessIdentity }
     | undefined;
   if (dev !== undefined) {
