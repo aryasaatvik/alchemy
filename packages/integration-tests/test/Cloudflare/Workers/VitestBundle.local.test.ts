@@ -106,7 +106,7 @@ test.provider(
 );
 
 test(
-  "the real Workers Vitest pool captures bootstrap errors with Sentry and preserves Effect and native RPC behavior",
+  "the real Workers Vitest pool handles client aborts, captures bootstrap errors and preserves RPC behavior",
   Effect.gen(function* () {
     const path = yield* Path.Path;
     const config = path.join(import.meta.dirname, "fixtures/vitest-bundle/vitest.config.ts");
@@ -126,7 +126,7 @@ test(
       { concurrency: "unbounded" },
     );
     if (code !== 0) return yield* Effect.fail(new Error(output));
-    expect(output).toMatch(/7 passed/);
+    expect(output).toMatch(/Tests\s+9 passed/);
   }),
   { tags: ["provider:cloudflare", "provider:cloudflare:worker", "local"], timeout: 90_000 },
 );

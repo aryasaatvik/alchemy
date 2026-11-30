@@ -17,16 +17,25 @@ export default defineConfig({
       );
     },
     projects: [
-      { name: "failure", main: "./sentry-failing-worker.ts" },
-      { name: "success", main: "./sentry-worker.ts" },
-      { name: "named", main: "./named-worker.ts" },
-      { name: "native", main: "./native-worker.ts" },
-    ].map(({ name, main }) => ({
+      { name: "failure", main: "./sentry-failing-worker.ts", testFile: "sentry-failure.pool.ts" },
+      { name: "success", main: "./sentry-worker.ts", testFile: "sentry-success.pool.ts" },
+      { name: "named", main: "./named-worker.ts", testFile: "named-entrypoint.pool.ts" },
+      { name: "native", main: "./native-worker.ts", testFile: "native-exports.pool.ts" },
+      {
+        name: "abort",
+        main: "./abort-worker.ts",
+        testFile: "client-abort.pool.ts",
+        workerCompatibility: {
+          ...compatibility,
+          flags: [...compatibility.flags, "enable_request_signal"],
+        },
+      },
+    ].map(({ name, main, testFile, workerCompatibility = compatibility }) => ({
       plugins: [
         workerBundle({
           main,
           stack: { name: "sentry-entry-wrapper", stage: name },
-          compatibility,
+          compatibility: workerCompatibility,
           entryWrapper: name === "failure" || name === "success" ? "./sentry-wrapper" : undefined,
         }),
         cloudflareTest({
@@ -44,7 +53,9 @@ export default defineConfig({
           miniflare: {
             ...(name === "native" && {
               bindings: { NATIVE_FIXTURE: "fixture binding" },
-              durableObjects: { DASHBOARD_AGENT: { className: "DashboardAgent", useSQLite: true } },
+              durableObjects: {
+                DASHBOARD_AGENT: { className: "DashboardAgent", useSQLite: true },
+              },
               workflows: {
                 AGENT_MODULE_WORKFLOWS: {
                   name: "native-workflow",
@@ -76,20 +87,14 @@ export default defineConfig({
               ],
             }),
             compatibilityDate: compatibility.date,
-            compatibilityFlags: compatibility.flags,
+            compatibilityFlags: workerCompatibility.flags,
           },
         }),
       ],
       test: {
         name,
         testTimeout: 15_000,
-        include: [
-          name === "native"
-            ? "native-exports.pool.ts"
-            : name === "named"
-              ? "named-entrypoint.pool.ts"
-              : `sentry-${name}.pool.ts`,
-        ],
+        include: [testFile],
       },
     })),
   },
