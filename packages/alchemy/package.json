@@ -150,6 +150,7 @@
     "@alchemy.run/node-utils": "workspace:*",
     "@alchemy.run/sigil": "catalog:",
     "capnweb": "catalog:",
+    "es-module-lexer": "catalog:",
     "fflate": "catalog:",
     "pathe": "catalog:",
     "picomatch": "catalog:",

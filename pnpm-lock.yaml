@@ -517,6 +517,9 @@ catalogs:
     dotenv:
       specifier: ^17.4.2
       version: 17.4.2
+    es-module-lexer:
+      specifier: 3.0.3
+      version: 3.0.3
     esbuild:
       specifier: ^0.28.1
       version: 0.28.2
@@ -10518,6 +10521,9 @@ importers:
       capnweb:
         specifier: 'catalog:'
         version: 0.12.0
+      es-module-lexer:
+        specifier: 'catalog:'
+        version: 3.0.3
       fflate:
         specifier: 'catalog:'
         version: 0.8.3

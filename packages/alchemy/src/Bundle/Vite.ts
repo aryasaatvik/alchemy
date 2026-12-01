@@ -1,3 +1,4 @@
+import { posix } from "node:path";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -13,6 +14,7 @@ import {
   type BundleFile,
   type BundleOutput,
 } from "./Bundle.ts";
+import { purePlugin } from "./PurePlugin.ts";
 
 export interface ViteBuildOutput {
   readonly clientDirectory: string | undefined;
@@ -84,7 +86,8 @@ export const viteBuildOutputPlugin = Effect.fn(function* ({
   let serverEntry: string | undefined;
   // `undefined` for an output a plugin removed after writing it (Vike deletes
   // its `.vite/manifest.json`): it isn't deployed, as with Wrangler.
-  const serverChunks = new Map<string, Effect.Effect<BundleFile | undefined, BundleError>>();
+  const serverFiles = new Map<string, Effect.Effect<BundleFile | undefined, BundleError>>();
+  const chunkSourceMaps = new Map<string, string>();
   const maybeExternalWorkspaces = new Set<string>();
 
   const findUp = yield* cachedFunction(
@@ -115,6 +118,11 @@ export const viteBuildOutputPlugin = Effect.fn(function* ({
   const plugin: vite.Plugin = {
     name: "alchemy:build-output",
     sharedDuringBuild: true,
+    configEnvironment(name) {
+      if (name === entryEnvironment && name !== "client") {
+        return { build: { rolldownOptions: { plugins: [purePlugin()] } } };
+      }
+    },
     configResolved(config) {
       const outDir = config.environments?.client?.build.outDir;
       clientOutDir = outDir === undefined ? undefined : path.resolve(config.root, outDir);
@@ -176,6 +184,12 @@ export const viteBuildOutputPlugin = Effect.fn(function* ({
           // Vite's build metadata (`.vite/manifest.json`), not a Worker module.
           if (file.fileName.startsWith(".vite/")) return;
           if (file.type === "chunk") {
+            if (file.sourcemapFileName) {
+              chunkSourceMaps.set(
+                fileName(file.fileName, this.environment),
+                fileName(file.sourcemapFileName, this.environment),
+              );
+            }
             file.imports
               .filter((self): self is keyof typeof RSC_MANIFEST => self in RSC_MANIFEST)
               .forEach((id) => {
@@ -190,7 +204,7 @@ export const viteBuildOutputPlugin = Effect.fn(function* ({
                 // entry worker's `import "../__vite_rsc_assets_manifest.js"`
                 // resolves to a module that isn't in the bundle and the
                 // deployed Worker fails at startup.
-                serverChunks.set(
+                serverFiles.set(
                   fileName(RSC_MANIFEST[id], this.environment),
                   readOutputFile(RSC_MANIFEST[id], this.environment),
                 );
@@ -199,7 +213,7 @@ export const viteBuildOutputPlugin = Effect.fn(function* ({
           // Read back from disk once the build completes, as Wrangler deploys
           // the output directory: plugins can rewrite written chunks in their
           // own `writeBundle` (Vike inlines its assets manifest there).
-          serverChunks.set(
+          serverFiles.set(
             fileName(file.fileName, this.environment),
             readOutputFile(file.fileName, this.environment),
           );
@@ -225,7 +239,7 @@ export const viteBuildOutputPlugin = Effect.fn(function* ({
     // Windows; worker module names are import specifiers, so a name like
     // `dist\ssr/index.js` deploys fine but can never be resolved by the
     // entry's `import "ssr/index.js"` — the worker 1101s at request time.
-    return `${relativeOutDir.replaceAll("\\", "/")}/${name}`;
+    return posix.join(relativeOutDir.replaceAll("\\", "/"), name);
   };
 
   // Read an output file from the file system.
@@ -252,29 +266,52 @@ export const viteBuildOutputPlugin = Effect.fn(function* ({
       Effect.mapError(bundleErrorFromUnknown),
     );
 
-  const makeServerBundle = () => {
-    if (!serverEntry && !serverChunks.size) return Effect.undefined;
-    if (!serverEntry) return Effect.die(new Cause.NoSuchElementError("Missing server entry"));
-    const filePaths = Array.from(serverChunks.keys()).sort((a, b) => a.localeCompare(b));
-    const entry = getChunk(serverEntry).pipe(
-      Effect.flatMap((file) =>
-        file
-          ? Effect.succeed(file)
-          : Effect.die(new Cause.NoSuchElementError(`Chunk ${serverEntry} not found`)),
-      ),
-    );
-    const rest = filePaths
-      .filter((filePath) => filePath !== serverEntry)
-      .map((filePath) => getChunk(filePath));
-    return Effect.all([entry, ...rest], { concurrency: "unbounded" }).pipe(
-      Effect.flatMap(([entryFile, ...files]) =>
-        bundleOutputFromFiles([
-          entryFile,
-          ...files.filter((file): file is BundleFile => file !== undefined),
-        ]),
-      ),
-    );
-  };
+  const makeServerBundle = Effect.fn(function* () {
+    if (!serverEntry && !serverFiles.size) return undefined;
+    if (!serverEntry)
+      return yield* Effect.die(new Cause.NoSuchElementError("Missing server entry"));
+    const entry = yield* serverFiles.get(serverEntry) ?? Effect.undefined;
+    if (!entry) {
+      return yield* Effect.die(new Cause.NoSuchElementError(`Chunk ${serverEntry} not found`));
+    }
+
+    // Traverse the final on-disk modules. Rolldown's dynamicImports can
+    // include calls optimized away during rendering, and framework plugins
+    // can rewrite imports to another environment after generateBundle.
+    const { parse } = yield* Effect.promise(() => import("es-module-lexer/js"));
+    const decoder = new TextDecoder();
+    const visited = new Set([entry.path]);
+    const pending = [entry];
+    const files: BundleFile[] = [];
+    while (pending.length > 0) {
+      const file = pending.pop()!;
+      files.push(file);
+      if (!/\.[cm]?js$/.test(file.path)) continue;
+      const code = typeof file.content === "string" ? file.content : decoder.decode(file.content);
+      const [imports] = parse(code, file.path);
+      const dependencies = imports.flatMap(({ specifier }) => {
+        if (specifier == null) return [];
+        return [
+          specifier.startsWith("./") || specifier.startsWith("../")
+            ? posix.join(posix.dirname(file.path), specifier)
+            : specifier,
+        ];
+      });
+      const map = chunkSourceMaps.get(file.path);
+      if (map !== undefined) dependencies.push(map);
+      for (const dependency of dependencies) {
+        const read = serverFiles.get(dependency);
+        if (read === undefined || visited.has(dependency)) continue;
+        visited.add(dependency);
+        const resolved = yield* read;
+        if (resolved !== undefined) pending.push(resolved);
+      }
+    }
+    return yield* bundleOutputFromFiles([
+      entry,
+      ...files.slice(1).sort((a, b) => a.path.localeCompare(b.path)),
+    ]);
+  });
 
   // Mirrors `@cloudflare/vite-plugin`: assets the Worker imports move to the
   // client output. Without a client build (no `index.html`), Vite never copies
@@ -301,14 +338,6 @@ export const viteBuildOutputPlugin = Effect.fn(function* ({
     }
     return directory;
   });
-
-  const getChunk = (path: string) => {
-    const chunk = serverChunks.get(path);
-    if (!chunk) {
-      return Effect.die(new Cause.NoSuchElementError(`Chunk ${path} not found`));
-    }
-    return chunk;
-  };
 
   return {
     plugin,

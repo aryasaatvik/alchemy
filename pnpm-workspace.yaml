@@ -186,6 +186,7 @@ catalog:
   drizzle-kit: "1.0.0-rc.5"
   drizzle-orm: "1.0.0-rc.5"
   effect: "~4.2.0"
+  es-module-lexer: "3.0.3"
   esbuild: "^0.28.1"
   fflate: "^0.8.3"
   fast-xml-parser: "^5.11.2"
