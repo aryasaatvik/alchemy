@@ -94,6 +94,10 @@ export default class ViteEffectWorker extends Cloudflare.Website.Vite<ViteEffect
         const request = yield* Cloudflare.Request;
         const { pathname, searchParams } = new URL(request.url);
         const id = searchParams.get("id") ?? "";
+        if (pathname === "/api/framework-evaluations") {
+          const key = Symbol.for("vite-effect-tanstack:framework-evaluations");
+          return HttpServerResponse.text(String(Reflect.get(globalThis, key) ?? 0));
+        }
         if (pathname === "/api/native") {
           const context = yield* Cloudflare.WorkerExecutionContext;
           const { raw } = yield* context.exports

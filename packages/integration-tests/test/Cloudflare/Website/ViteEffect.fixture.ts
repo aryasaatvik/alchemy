@@ -27,6 +27,23 @@ export const loadFailingViteEffectWorker = Effect.gen(function* () {
   return Worker;
 });
 
+export const exerciseLazyFramework = Effect.fn(function* (url: string) {
+  const counts = new URL("/api/framework-evaluations", url);
+  const before = yield* HttpClient.get(counts);
+  expect([before.status, yield* before.text]).toEqual([200, "0"]);
+
+  for (let i = 0; i < 3; i++) {
+    const page = yield* HttpClient.get(new URL("/", url));
+    const html = yield* page.text;
+    expect([page.status, html]).toEqual([
+      200,
+      expect.stringContaining("<main>vite-effect-tanstack-ssr</main>"),
+    ]);
+  }
+  const after = yield* HttpClient.get(counts);
+  expect([after.status, yield* after.text]).toEqual([200, "1"]);
+});
+
 const workflowReceipt = HttpClientResponse.schemaBodyJson(
   Schema.Struct({
     executionId: Schema.String,

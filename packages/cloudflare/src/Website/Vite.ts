@@ -278,6 +278,7 @@ type ViteEffectProps = InputProps<
  * imports that module and makes it available through `Website.Framework`.
  * The Effect implementation's `fetch` handles each request that reaches
  * the Worker. When it is omitted, the framework handles the request.
+ * The framework server loads on the first request forwarded to it.
  * Without a framework handler, the fallback serves `env.ASSETS` or a 404.
  * If the Effect module lives outside `rootDir`, add it to `memo.include` so
  * edits invalidate the build.

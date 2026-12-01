@@ -204,7 +204,7 @@ const reservedClassNames = new Set(
     "new null package private protected public return static super switch this throw true try " +
     "typeof var void while with yield " +
     "Effect env DurableObject WorkerEntrypoint WorkflowEntrypoint makeDurableObjectBridge " +
-    "makeWorkerBridge makeWorkflowBridge withSqlMigrations makeEntrypointLayer entrypoint framework " +
+    "makeWorkerBridge makeWorkflowBridge withSqlMigrations makeEntrypointLayer entrypoint framework load " +
     "entryWrapperModule wrap meta withRpcProxy withRpcPrototype DurableObjectBridge WorkflowBridgeFn " +
     "Object Reflect Symbol Proxy TypeError"
   ).split(" "),
@@ -322,11 +322,6 @@ import { makeDurableObjectBridge, makeWorkerBridge${hasWfClasses ? ", makeWorkfl
 import { makeEntrypointLayer } from "alchemy/Runtime";
 
 import entrypoint from ${JSON.stringify(importPath)};${
-    vite?.framework === undefined
-      ? ""
-      : `
-import * as framework from ${JSON.stringify(vite.framework)};`
-  }${
     entryWrapper === undefined
       ? ""
       : `
@@ -344,13 +339,24 @@ const wrap = (bridge) => {
   return wrapped;
 };
 `
+  }${
+    vite?.framework === undefined
+      ? ""
+      : `
+let framework;
+const load = () => framework ??= import(${JSON.stringify(vite.framework)})
+  .then((module) => module.default ?? module)
+  .catch((error) => {
+    framework = undefined;
+    throw error;
+  });
+`
   }
-
 const meta = {${
     vite === undefined
       ? ""
       : `
-  framework: ${vite.framework === undefined ? "{}" : "framework.default ?? framework"},`
+  framework: ${vite.framework === undefined ? "() => ({})" : "load"},`
   }
   entrypoint: ${hasMigrations ? `withSqlMigrations(entrypoint, ${JSON.stringify(migrations)})` : "entrypoint"},
   stack: {
