@@ -520,33 +520,37 @@ it(
 );
 
 it(
-  "binding rows follow a failed host",
+  "binding rows follow a failed or interrupted host",
   () => {
-    const { service } = makeStatic();
     const worker = {
       ...updateNode({ a: 1 }, { a: 2 }, "Worker"),
       bindings: [{ sid: "BUCKET", action: "update" as const, data: {} }],
     };
-    const tree = new PlanTree(planWith([worker]), {
-      mode: "apply",
-      label: "Deploying stack",
-      busy: true,
-    });
-    tree.emit({
-      type: "apply.resource.status",
-      fqn: "Worker",
-      id: "Worker",
-      resourceType: "Test.Resource",
-      status: "fail",
-      message: "worker failed",
-    });
+    for (const [status, message, failures] of [
+      ["fail", "worker failed", 1],
+      ["interrupted", "Cancelled after Upstream failed", 0],
+    ] as const) {
+      const tree = new PlanTree(planWith([worker]), {
+        mode: "apply",
+        label: "Deploying stack",
+        busy: true,
+      });
+      tree.emit({
+        type: "apply.resource.status",
+        fqn: "Worker",
+        id: "Worker",
+        resourceType: "Test.Resource",
+        status,
+        message,
+      });
 
-    const output = formatStatic(<Plan tree={tree} />, { columns: 80 });
-    expect(tree.progress()).toEqual({ completed: 1, failures: 1, total: 1 });
-    expect(output).toContain("1 fail");
-    expect(output).toContain("Deploying stack (1/1)");
-    expect(output).toContain("worker failed");
-    expect(output).not.toContain("pending");
+      const output = formatStatic(<Plan tree={tree} />, { columns: 80 });
+      expect(tree.progress()).toEqual({ completed: 1, failures, total: 1 });
+      expect(output).toContain(`1 ${status}`);
+      expect(output).toContain("Deploying stack (1/1)");
+      expect(output).toContain(message);
+      expect(output).not.toContain("pending");
+    }
   },
   { tags: ["unit", "local"] },
 );
