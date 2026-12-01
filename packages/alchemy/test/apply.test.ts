@@ -15,6 +15,7 @@ import { Action } from "@/Action";
 import { adopt, AdoptPolicy, OwnedBySomeoneElse, Unowned, Unresolved } from "@/AdoptPolicy";
 import { apply, DestroyError } from "@/Apply";
 import { isResolved } from "@/Diff";
+import { onEvent, type ResourceStatusChanged } from "@/Events";
 import * as ProviderLayer from "@/Local/ProviderLayer";
 import * as Namespace from "@/Namespace.ts";
 import * as Output from "@/Output";
@@ -2401,6 +2402,64 @@ describe("prop-flow convergence", { tags: ["unit", "local"] }, () => {
       );
 
       expect(finalized).toBe(1);
+    }),
+  );
+
+  test.provider("reports interrupted dependents without repeating the upstream error", (stack) =>
+    Effect.gen(function* () {
+      yield* stack.destroy();
+      const independentStarted = yield* Deferred.make<void>();
+      const upstreamFailed = yield* Deferred.make<void>();
+      const events: ResourceStatusChanged[] = [];
+      const failure = new ResourceFailure();
+      const FollowUp = Action("FollowUp", (_: { input: string }) =>
+        Effect.die("Unexpected follow-up execution"),
+      );
+      const result = yield* Effect.gen(function* () {
+        const upstream = yield* TestResource("Upstream", { string: "upstream" });
+        const dependent = yield* TestResource("Dependent", { string: upstream.string });
+        yield* TestResource("Transitive", { string: dependent.string });
+        yield* FollowUp({ input: dependent.string });
+        yield* TestResource("Independent", { string: "independent" });
+      }).pipe(
+        stack.deploy,
+        Effect.provideService(TestResourceHooks, {
+          create: (id) =>
+            id === "Upstream"
+              ? Deferred.await(independentStarted).pipe(Effect.andThen(Effect.fail(failure)))
+              : id === "Independent"
+                ? Deferred.succeed(independentStarted, undefined).pipe(
+                    Effect.andThen(Deferred.await(upstreamFailed)),
+                  )
+                : Effect.die(`Unexpected reconcile of ${id}`),
+        }),
+        onEvent((event) =>
+          Effect.gen(function* () {
+            if (event.type !== "apply.resource.status") return;
+            events.push(event);
+            if (event.id === "Upstream" && event.status === "fail") {
+              yield* Deferred.succeed(upstreamFailed, undefined);
+            }
+          }),
+        ),
+        Effect.exit,
+      );
+      assert(Exit.isFailure(result));
+      expect(result.cause.reasons).toHaveLength(1);
+      expect(Cause.findErrorOption(result.cause)).toEqual(Option.some(failure));
+      const last = (id: string) => events.findLast((event) => event.id === id);
+      expect(last("Upstream")).toMatchObject({
+        status: "fail",
+        message: "ResourceFailure: Failed to create",
+      });
+      for (const id of ["Dependent", "Transitive", "FollowUp"]) {
+        expect(last(id)).toMatchObject({
+          status: "interrupted",
+          message: "Cancelled after Upstream failed",
+        });
+      }
+      expect(last("Independent")?.status).toBe("created");
+      yield* stack.destroy();
     }),
   );
 

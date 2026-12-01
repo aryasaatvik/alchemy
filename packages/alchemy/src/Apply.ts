@@ -543,21 +543,21 @@ const executePlan = Effect.fn(function* (
   const isActionNode = (node: Apply | ActionApply): node is ActionApply =>
     "kind" in node && node.kind === "action";
 
-  const ready = Object.fromEntries(
+  const ready: ReadySignals = Object.fromEntries(
     yield* Effect.forEach(Object.keys(allNodes), (fqn) =>
-      Effect.map(Deferred.make<void>(), (d) => [fqn, d] as const),
+      Effect.map(Deferred.make<void, DependencyUnavailable>(), (d) => [fqn, d] as const),
     ),
-  ) as Record<string, Deferred.Deferred<void>>;
+  );
 
   // `readyStable` fires only when a node has reached its TERMINAL output —
   // resources after `reconcile`, tasks after the body completes. Resource
   // precreate stubs do NOT signal `readyStable`, so any consumer that
   // requires stable inputs (e.g. Tasks) waits past the precreate phase.
-  const readyStable = Object.fromEntries(
+  const readyStable: ReadySignals = Object.fromEntries(
     yield* Effect.forEach(Object.keys(allNodes), (fqn) =>
-      Effect.map(Deferred.make<void>(), (d) => [fqn, d] as const),
+      Effect.map(Deferred.make<void, DependencyUnavailable>(), (d) => [fqn, d] as const),
     ),
-  ) as Record<string, Deferred.Deferred<void>>;
+  );
 
   const waitForDeps = (downstreamFqn: string, fqns: string[]) =>
     Effect.forEach(
@@ -570,7 +570,7 @@ const executePlan = Effect.fn(function* (
         // `reconcile` runs, so a downstream waiting on `ready` would proceed
         // (and even finish) even though the upstream's reconcile later
         // failed. Waiting on `readyStable` means the downstream's
-        // `waitForDeps` short-circuits with the upstream's failure cause.
+        // `waitForDeps` short-circuits if the upstream could not finish.
         //
         // Cycle members are the exception: peers in an SCC depend on each
         // other, so they must rendezvous on the early `ready`/precreate
@@ -631,15 +631,18 @@ const executePlan = Effect.fn(function* (
     ...priorOutputs,
   });
 
-  const failures: LifecycleFailure[] = [];
+  const failures: Cause.Cause<unknown>[] = [];
 
   yield* Effect.forEach(
     Object.entries(allNodes),
-    ([fqn, node]) =>
-      (node as ActionApply).kind === "action"
+    ([fqn, node]) => {
+      const action = isActionNode(node);
+      const definition = action ? node.def : node.resource;
+      const providerMode = action ? undefined : node.mode;
+      const execute = action
         ? executeActionNode(
             fqn,
-            node as ActionApply,
+            node,
             tracker,
             outputs,
             ready,
@@ -650,11 +653,10 @@ const executePlan = Effect.fn(function* (
             stackName,
             stage,
             waitForStableDeps,
-            failures,
           )
         : executeNode(
             fqn,
-            node as Apply,
+            node,
             tracker,
             outputs,
             ready,
@@ -665,37 +667,76 @@ const executePlan = Effect.fn(function* (
             stackName,
             stage,
             (fqns) => waitForDeps(fqn, fqns),
-            failures,
             plan.cycles.get(fqn),
             (fqns) => fqns.every(isSettled),
             getPriorOutputs,
+          );
+
+      // Settle each node even if it is interrupted. Dependency signals carry
+      // the origin of the cancellation; only the originating node owns its cause.
+      return Effect.uninterruptibleMask((restore) =>
+        restore(execute).pipe(
+          Effect.catchCause((cause) =>
+            Effect.gen(function* () {
+              const error = Cause.findErrorOption(cause);
+              const dependency =
+                Option.isSome(error) && error.value instanceof DependencyUnavailable
+                  ? error.value
+                  : undefined;
+              const interrupted = dependency !== undefined || Cause.hasInterruptsOnly(cause);
+              if (dependency === undefined) failures.push(cause);
+
+              const unavailable =
+                dependency ??
+                new DependencyUnavailable({
+                  fqn,
+                  failed: !interrupted,
+                });
+
+              yield* reportEvent({
+                type: "apply.resource.status",
+                fqn,
+                id: definition.LogicalId,
+                resourceType: definition.Type,
+                status: interrupted ? "interrupted" : "fail",
+                message: dependency
+                  ? `Cancelled after ${dependency.fqn} ${dependency.failed ? "failed" : "was interrupted"}`
+                  : interrupted
+                    ? "Cancelled"
+                    : failureMessage(cause),
+                providerMode,
+              });
+              yield* Deferred.fail(ready[fqn], unavailable);
+              yield* Deferred.fail(readyStable[fqn], unavailable);
+            }),
           ),
+        ),
+      );
+    },
     { concurrency: "unbounded" },
   );
 
   if (failures.length > 0) {
-    // Aggregate every collected lifecycle failure into a single parallel Cause
-    // so the apply ends with one combined error containing every distinct
-    // failure / defect that occurred across the concurrent fibers.
-    return yield* Effect.failCause(failures.map((f) => f.cause).reduce(Cause.combine));
+    // Independent branches finish and contribute their own lifecycle failures.
+    return yield* Effect.failCause(failures.reduce(Cause.combine));
   }
   return getPriorOutputs();
 });
 
-interface LifecycleFailure {
+class DependencyUnavailable extends Data.TaggedError("DependencyUnavailable")<{
   fqn: string;
-  logicalId: string;
-  type: string;
-  cause: Cause.Cause<unknown>;
-}
+  failed: boolean;
+}> {}
+
+type ReadySignals = Record<string, Deferred.Deferred<void, DependencyUnavailable>>;
 
 const executeNode = (
   fqn: string,
   node: Apply,
   tracker: Record<string, ResourceTracker>,
   outputs: Record<string, any>,
-  ready: Record<string, Deferred.Deferred<void>>,
-  readyStable: Record<string, Deferred.Deferred<void>>,
+  ready: ReadySignals,
+  readyStable: ReadySignals,
   terminalStatuses: Map<
     string,
     {
@@ -717,13 +758,12 @@ const executeNode = (
   },
   stackName: string,
   stage: string,
-  waitForDeps: (fqns: string[]) => Effect.Effect<void[], never, never>,
-  failures: LifecycleFailure[],
+  waitForDeps: (fqns: string[]) => Effect.Effect<void[], DependencyUnavailable>,
   /** The members of this node's cycle, or `undefined` outside any cycle. */
   cyclePeers: ReadonlySet<string> | undefined,
   upstreamsSettled: (fqns: string[]) => boolean,
   getPriorOutputs: () => Record<string, unknown>,
-): Effect.Effect<void, never, never> =>
+): Effect.Effect<void, unknown> =>
   Effect.gen(function* () {
     const inCycle = cyclePeers !== undefined;
     const logicalId = node.resource.LogicalId;
@@ -1692,27 +1732,6 @@ const executeNode = (
 
     return yield* Effect.die(`Unknown action: ${(node as { action: string }).action}`);
   }).pipe(
-    Effect.catchCause((cause) =>
-      // Record the failure, propagate it to any downstream resources waiting on
-      // our Deferred (so their waitForDeps short-circuits instead of deadlocking),
-      // emit a "fail" status, and resolve to void so Effect.all
-      // does not interrupt sibling fibers. The aggregated cause is raised at
-      // the end of executePlan.
-      Effect.gen(function* () {
-        failures.push({ fqn, logicalId: node.resource.LogicalId, type: node.resource.Type, cause });
-        yield* Deferred.failCause(ready[fqn], cause as Cause.Cause<never>);
-        yield* Deferred.failCause(readyStable[fqn], cause as Cause.Cause<never>);
-        yield* reportEvent({
-          type: "apply.resource.status",
-          fqn,
-          id: node.resource.LogicalId,
-          resourceType: node.resource.Type,
-          status: "fail",
-          message: failureMessage(cause),
-          providerMode: node.mode,
-        });
-      }),
-    ),
     Effect.withSpan("apply.resource", {
       attributes: {
         "alchemy.resource.fqn": fqn,
@@ -1721,7 +1740,7 @@ const executeNode = (
         "alchemy.resource.action": node.action,
       },
     }),
-  ) as Effect.Effect<void, never, never>;
+  ) as Effect.Effect<void, unknown>;
 
 // ── Task execution ─────────────────────────────────────────────────────────
 //
@@ -1754,8 +1773,8 @@ const executeActionNode = (
   node: ActionApply,
   tracker: Record<string, ResourceTracker>,
   outputs: Record<string, any>,
-  ready: Record<string, Deferred.Deferred<void>>,
-  readyStable: Record<string, Deferred.Deferred<void>>,
+  ready: ReadySignals,
+  readyStable: ReadySignals,
   terminalStatuses: Map<
     string,
     {
@@ -1777,9 +1796,8 @@ const executeActionNode = (
   },
   stackName: string,
   stage: string,
-  waitForDeps: (fqns: string[]) => Effect.Effect<void[], never, never>,
-  failures: LifecycleFailure[],
-): Effect.Effect<void, never, any> =>
+  waitForDeps: (fqns: string[]) => Effect.Effect<void[], DependencyUnavailable>,
+): Effect.Effect<void, unknown, any> =>
   Effect.gen(function* () {
     const task = node.def;
     const logicalId = task.LogicalId;
@@ -1881,21 +1899,6 @@ const executeActionNode = (
     terminalStatuses.set(fqn, { fqn, id: logicalId, type: task.Type, status: "ran" });
     yield* report("ran");
   }).pipe(
-    Effect.catchCause((cause) =>
-      Effect.gen(function* () {
-        failures.push({ fqn, logicalId: node.def.LogicalId, type: node.def.Type, cause });
-        yield* Deferred.failCause(ready[fqn], cause as Cause.Cause<never>);
-        yield* Deferred.failCause(readyStable[fqn], cause as Cause.Cause<never>);
-        yield* reportEvent({
-          type: "apply.resource.status",
-          fqn,
-          id: node.def.LogicalId,
-          resourceType: node.def.Type,
-          status: "fail",
-          message: failureMessage(cause),
-        });
-      }),
-    ),
     Effect.withSpan("apply.action", {
       attributes: {
         "alchemy.action.fqn": fqn,
@@ -1904,7 +1907,7 @@ const executeActionNode = (
         "alchemy.action.verb": node.action,
       },
     }),
-  ) as Effect.Effect<void, never, any>;
+  );
 
 // ── Phase 3: imperative convergence loop ───────────────────────────────────
 //

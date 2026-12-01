@@ -332,9 +332,11 @@ export const LoggingCli = Layer.effect(
                   const statuses = [...terminal.values()];
                   const failed = statuses.filter((s) => s === "fail").length;
                   const skipped = statuses.filter((s) => s === "skipped").length;
-                  const succeeded = terminal.size - failed - skipped;
+                  const interrupted = statuses.filter((s) => s === "interrupted").length;
+                  const succeeded = terminal.size - failed - skipped - interrupted;
                   const parts = [green(`${succeeded} succeeded`)];
                   if (failed) parts.push(red(`${failed} failed`));
+                  if (interrupted) parts.push(dim(`${interrupted} interrupted`));
                   if (skipped) parts.push(dim(`${skipped} skipped`));
                   return present("").pipe(
                     Effect.andThen(
