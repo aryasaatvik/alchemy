@@ -52,13 +52,16 @@ interface FrameworkHandler {
   ) => Response | Promise<Response>;
 }
 
+type LoadFramework = () => FrameworkHandler | Promise<FrameworkHandler>;
+
 const frameworkFetch = (
-  framework: FrameworkHandler,
+  loadFramework: LoadFramework,
   request: Request,
   env: Record<string, unknown>,
   ctx: cf.ExecutionContext,
 ) =>
   Effect.promise(async () => {
+    const framework = await loadFramework();
     if (framework.fetch !== undefined) return framework.fetch(request, env, ctx);
     const assets = env.ASSETS;
     if (
@@ -81,7 +84,7 @@ export const makeWorkerBridge = (
     stack,
     entrypoint,
     framework,
-  }: { stack: { name: string; stage: string }; entrypoint: any; framework?: FrameworkHandler },
+  }: { stack: { name: string; stage: string }; entrypoint: any; framework?: LoadFramework },
   exportName?: string,
 ) =>
   makeWorkerdWorkerBridge<WorkerRuntimeContext>(Base, {

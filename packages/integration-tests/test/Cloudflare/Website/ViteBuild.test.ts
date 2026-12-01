@@ -1,4 +1,7 @@
 import * as Cloudflare from "@alchemy.run/cloudflare";
+import { Runtime, layerRuntime, type RuntimeWorker } from "@alchemy.run/cloudflare-runtime/core";
+import * as DurableObjectBinding from "@alchemy.run/cloudflare-runtime/core/bindings/DurableObjectNamespace";
+import * as WorkflowBinding from "@alchemy.run/cloudflare-runtime/core/bindings/workflows";
 import { CloudflareEnvironment } from "@alchemy.run/cloudflare/CloudflareEnvironment";
 import { makeSourceContext } from "@alchemy.run/cloudflare/Workers/Source";
 import { makeEffectVirtualEntry } from "@alchemy.run/cloudflare/Workers/Sources/Rolldown";
@@ -6,6 +9,8 @@ import { viteBuild } from "@alchemy.run/cloudflare/Workers/Sources/Vite";
 import { describeViteEffectEntry } from "@alchemy.run/cloudflare/Workers/Sources/ViteEffectEntry";
 import { describe, expect } from "@alchemy.run/test";
 import * as Test from "@alchemy.run/test/Alchemy";
+import * as Credentials from "@distilled.cloud/cloudflare/Credentials";
+import type { BundleFile, BundleOutput } from "alchemy/Bundle/Bundle";
 import * as Stack from "alchemy/Stack";
 import { Stage } from "alchemy/Stage";
 import { inMemoryState } from "alchemy/State";
@@ -13,12 +18,14 @@ import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as Layer from "effect/Layer";
 import { MinimumLogLevel } from "effect/References";
 import * as pathe from "pathe";
 import { cloneFixture } from "../Utils/Fixture.ts";
 import { expectResponse } from "../Utils/Http.ts";
 import { expectWorkerExists, waitForWorkerToBeDeleted } from "../Utils/Worker.ts";
-import { loadViteEffectWorker } from "./ViteEffect.fixture.ts";
+import { exerciseLazyFramework, loadViteEffectWorker } from "./ViteEffect.fixture.ts";
 
 // The build output of a `Website.Vite` Worker, mirroring
 // `@cloudflare/vite-plugin`'s `explicit-resource-management` and
@@ -57,6 +64,35 @@ const expectText = (url: string, expected: string, status = 200) =>
       ? undefined
       : `${res.status} ${JSON.stringify(res.body.slice(0, 300))}, expected ${JSON.stringify(expected)}`,
   );
+
+const moduleCode = ({ content }: BundleFile) =>
+  typeof content === "string" ? content : new TextDecoder().decode(content);
+
+const serveBundle = Effect.fn(
+  function* (
+    bundle: BundleOutput,
+    compatibility: { date: string; flags: string[] },
+    options?: Pick<RuntimeWorker, "bindings" | "durableObjectNamespaces" | "workflows">,
+  ) {
+    const runtime = yield* Runtime;
+    const url = yield* runtime.start({
+      name: "vite-build-test",
+      compatibilityDate: compatibility.date,
+      compatibilityFlags: compatibility.flags,
+      modules: bundle.files
+        .filter((file) => /\.m?js$/.test(file.path))
+        .map((file) => ({ name: file.path, type: "ESModule", content: moduleCode(file) })),
+      ...options,
+      bindings: options?.bindings ?? [],
+    });
+    return url.href;
+  },
+  Effect.provide(
+    layerRuntime({ api: { accountId: "local" } }).pipe(
+      Layer.provide(Layer.merge(Credentials.fromEnv(), FetchHttpClient.layer)),
+    ),
+  ),
+);
 
 const buildEffectEntry = Effect.fn(function* (
   input: string | Record<string, string>,
@@ -113,8 +149,10 @@ const buildEffectEntry = Effect.fn(function* (
   );
   const bundle = yield* output.serverBundle;
   if (bundle === undefined) return yield* Effect.die("Expected a Worker bundle");
-  const { content } = bundle.files[0];
-  return typeof content === "string" ? content : new TextDecoder().decode(content);
+  return bundle.files
+    .filter((file) => /\.[m]?js$/.test(file.path))
+    .map(moduleCode)
+    .join("\n");
 });
 
 const localWebsite = {
@@ -365,15 +403,37 @@ describe("Website.Vite build output", () => {
       );
       const bundle = yield* output.serverBundle;
       expect(output.clientDirectory).toBeDefined();
-      expect(bundle).toBeDefined();
-      const content = bundle!.files[0].content;
-      const code = typeof content === "string" ? content : new TextDecoder().decode(content);
+      if (bundle === undefined) return yield* Effect.die("Expected an Effect Worker bundle");
+      const entryFile = bundle.files[0];
+      const code = moduleCode(entryFile);
       expect(code).toMatch(/export \{[^}]*\bReceipt\b[^}]*\}/);
       expect(code).toMatch(/export \{[^}]*\bNativeEngine\b[^}]*\}/);
       expect(code).toMatch(/export \{[^}]*\bViteApi\b[^}]*\}/);
       expect(code).toContain('"vite-alias"');
       expect(code).toMatch(/export \{[^}]*\bNativeViteApi\b[^}]*\}/);
       expect(code).toContain("x-entry-wrapper");
+      const marker = "vite-effect-tanstack:framework-evaluations";
+      const framework = bundle.files.find(
+        (file) =>
+          file.path !== entryFile.path &&
+          /\.[m]?js$/.test(file.path) &&
+          moduleCode(file).includes(marker),
+      );
+      expect(framework).toBeDefined();
+      const specifier = `./${pathe.relative(pathe.dirname(entryFile.path), framework!.path)}`;
+      expect(code).toContain(`import("${specifier}")`);
+      expect(code).not.toContain(`from "${specifier}"`);
+      const workflow = { workflowName: "ViteEffectGreet", className: "NativeEngine" };
+      yield* exerciseLazyFramework(
+        yield* serveBundle(bundle, compatibility, {
+          workflows: [workflow],
+          durableObjectNamespaces: [{ className: "Receipt", sql: true }],
+          bindings: [
+            WorkflowBinding.local({ binding: workflow.className, ...workflow }),
+            DurableObjectBinding.local({ binding: "Receipt", className: "Receipt" }),
+          ],
+        }),
+      );
     }),
     { tags: ["provider:cloudflare", "provider:cloudflare:website", "local"], timeout: 90_000 },
   );

@@ -10,6 +10,8 @@ import * as Effect from "effect/Effect";
  *
  * Alchemy supplies the service in the generated runtime entry. The Effect
  * module can use it without loading the framework server at plan time.
+ * At runtime, the first request forwarded to the framework loads the handler
+ * and the Worker isolate reuses it for subsequent requests.
  *
  * @primitive
  * @product Website

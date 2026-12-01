@@ -5,6 +5,7 @@ import * as Effect from "effect/Effect";
 import * as HttpClient from "effect/http/HttpClient";
 import FailingRolldownWorker from "./fixtures/vite-effect-tanstack/failing-rolldown-worker.ts";
 import {
+  exerciseLazyFramework,
   exerciseViteEffectWorker,
   loadFailingViteEffectWorker,
   loadViteEffectWorker,
@@ -19,6 +20,7 @@ test.provider(
       yield* stack.destroy();
       const Worker = yield* loadViteEffectWorker;
       const { url } = yield* stack.deploy(Worker);
+      yield* exerciseLazyFramework(url!);
       const response = yield* HttpClient.get(new URL("/api/wrapper", url));
       expect(response.status).toBe(200);
       expect(response.headers["x-entry-wrapper"]).toBe("active");
