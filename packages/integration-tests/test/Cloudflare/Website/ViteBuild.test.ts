@@ -1,5 +1,6 @@
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import { Runtime, layerRuntime, type RuntimeWorker } from "@alchemy.run/cloudflare-runtime/core";
+import * as AssetsBinding from "@alchemy.run/cloudflare-runtime/core/bindings/assets/Assets";
 import * as DurableObjectBinding from "@alchemy.run/cloudflare-runtime/core/bindings/DurableObjectNamespace";
 import * as WorkflowBinding from "@alchemy.run/cloudflare-runtime/core/bindings/workflows";
 import { CloudflareEnvironment } from "@alchemy.run/cloudflare/CloudflareEnvironment";
@@ -41,6 +42,7 @@ const explicitResourceManagementFixtureDir = pathe.resolve(
   "vite-explicit-resource-management-fixture",
 );
 const prerenderingFixtureDir = pathe.resolve(import.meta.dirname, "vite-prerendering-fixture");
+const reactRouterRscFixtureDir = pathe.resolve(import.meta.dirname, "react-router-rsc-fixture");
 
 type Mode = "live" | "dev";
 
@@ -72,7 +74,7 @@ const serveBundle = Effect.fn(
   function* (
     bundle: BundleOutput,
     compatibility: { date: string; flags: string[] },
-    options?: Pick<RuntimeWorker, "bindings" | "durableObjectNamespaces" | "workflows">,
+    options?: Pick<RuntimeWorker, "assets" | "bindings" | "durableObjectNamespaces" | "workflows">,
   ) {
     const runtime = yield* Runtime;
     const url = yield* runtime.start({
@@ -423,6 +425,29 @@ describe("Website.Vite build output", () => {
       const specifier = `./${pathe.relative(pathe.dirname(entryFile.path), framework!.path)}`;
       expect(code).toContain(`import("${specifier}")`);
       expect(code).not.toContain(`from "${specifier}"`);
+      const modules = new Map(
+        bundle.files.filter((file) => !file.path.endsWith(".map")).map((file) => [file.path, file]),
+      );
+      const scanner = new Bun.Transpiler();
+      const reachable = new Set<string>();
+      const visit = (file: BundleFile) => {
+        if (reachable.has(file.path)) return;
+        reachable.add(file.path);
+        for (const { path } of scanner.scanImports(moduleCode(file))) {
+          const dependency = modules.get(
+            pathe.normalize(pathe.join(pathe.dirname(file.path), path)),
+          );
+          if (dependency) visit(dependency);
+        }
+      };
+      visit(entryFile);
+      expect(reachable).toEqual(new Set(modules.keys()));
+      for (const file of bundle.files.filter((file) => file.path.endsWith(".map"))) {
+        expect(reachable.has(file.path.slice(0, -4))).toBe(true);
+      }
+      const sources = Array.from(modules.values(), moduleCode).join("\n");
+      expect(sources).not.toContain("rolldown-binding");
+      expect(sources).not.toContain("detachQueueConsumersOfScript");
       const workflow = { workflowName: "ViteEffectGreet", className: "NativeEngine" };
       yield* exerciseLazyFramework(
         yield* serveBundle(bundle, compatibility, {
@@ -436,6 +461,97 @@ describe("Website.Vite build output", () => {
       );
     }),
     { tags: ["provider:cloudflare", "provider:cloudflare:website", "local"], timeout: 90_000 },
+  );
+
+  devTest(
+    "Vite Effect Worker without a framework serves ASSETS or a 404",
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      yield* fs.makeDirectory(tempRoot, { recursive: true });
+      const rootDir = yield* fs.makeTempDirectoryScoped({ directory: tempRoot });
+      const mainPath = pathe.join(rootDir, "worker.ts");
+      yield* fs.writeFileString(pathe.join(rootDir, "package.json"), '{"type":"module"}');
+      yield* fs.writeFileString(
+        mainPath,
+        `
+        import * as Cloudflare from "@alchemy.run/cloudflare";
+        import * as Effect from "effect/Effect";
+        export default Cloudflare.Website.Vite(
+          "Fallback", { main: import.meta.url }, Effect.succeed({})
+        );
+      `,
+      );
+      const compatibility = { date: "2026-11-01", flags: ["nodejs_compat"] };
+      const output = yield* viteBuild(
+        rootDir,
+        {},
+        {
+          compatibilityDate: compatibility.date,
+          compatibilityFlags: compatibility.flags,
+        },
+        "Fallback",
+        {
+          mainPath,
+          stack: { name: "Fallback", stage: "test" },
+          exports: [],
+        },
+      );
+      const bundle = yield* output.serverBundle;
+      if (!bundle) return yield* Effect.die("Expected an Effect Worker bundle");
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const url = yield* serveBundle(bundle, compatibility);
+          yield* expectText(new URL("/missing", url).href, "Not Found", 404);
+        }),
+      );
+      const directory = pathe.join(rootDir, "assets");
+      yield* fs.makeDirectory(directory);
+      yield* fs.writeFileString(pathe.join(directory, "asset.txt"), "asset fallback");
+      const url = yield* serveBundle(bundle, compatibility, {
+        assets: { directory, runWorkerFirst: true },
+        bindings: [AssetsBinding.local("ASSETS")],
+      });
+      yield* expectText(new URL("/asset.txt", url).href, "asset fallback");
+    }),
+    localWebsite,
+  );
+
+  devTest(
+    "Vite collects the React Router RSC entry and its dynamically imported SSR environment",
+    Effect.gen(function* () {
+      const rootDir = yield* cloneFixture(reactRouterRscFixtureDir, {
+        prefix: "alchemy-vite-build-rsc-",
+        tempRoot,
+        entries: ["app", "package.json", "react-router-vite", "tsconfig.json", "vite.config.ts"],
+      });
+      const compatibility = { date: "2026-11-01", flags: ["nodejs_compat"] };
+      const output = yield* viteBuild(
+        rootDir,
+        {},
+        {
+          compatibilityDate: compatibility.date,
+          compatibilityFlags: compatibility.flags,
+          viteEnvironments: { entry: "rsc", children: ["ssr"] },
+        },
+        "ViteRscBuild",
+      );
+      const bundle = yield* output.serverBundle;
+      if (!bundle) return yield* Effect.die("Expected a React Router RSC Worker bundle");
+      expect(bundle.files.some((file) => file.path.startsWith("dist/ssr/"))).toBe(true);
+      expect(bundle.files.some((file) => file.path.startsWith("dist/client/"))).toBe(false);
+      const url = yield* serveBundle(bundle, compatibility);
+      yield* expectResponse(new URL("/", url).href, (response) =>
+        response.status === 200 && response.body.includes("React Router Vite")
+          ? undefined
+          : `${response.status} ${response.body.slice(0, 300)}`,
+      );
+      yield* expectResponse(new URL("/worker-render", url).href, (response) =>
+        response.status === 200 && response.body.includes("Worker render via the ssr environment.")
+          ? undefined
+          : `${response.status} ${response.body.slice(0, 300)}`,
+      );
+    }),
+    { ...localWebsite, timeout: 90_000 },
   );
 
   for (const mode of ["live", "dev"] as const satisfies ReadonlyArray<Mode>) {
