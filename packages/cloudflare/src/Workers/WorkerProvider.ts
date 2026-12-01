@@ -4,7 +4,7 @@ import * as rulesets from "@distilled.cloud/cloudflare/rulesets";
 import * as workers from "@distilled.cloud/cloudflare/workers";
 import * as wfp from "@distilled.cloud/cloudflare/workers-for-platforms";
 import { Unowned, Unresolved } from "alchemy/AdoptPolicy";
-import { dotAlchemyDirectory } from "alchemy/AlchemyContext";
+import { AlchemyContext, dotAlchemyDirectory } from "alchemy/AlchemyContext";
 import { havePropsChanged, isResolved, stripEffects } from "alchemy/Diff";
 import * as ProviderLayer from "alchemy/Local/ProviderLayer";
 import * as Provider from "alchemy/Provider";
@@ -4745,6 +4745,11 @@ export const LiveWorkerProvider = () =>
               ),
             );
           }),
+        validate: Effect.fn(function* ({ fqn, news, bindings }) {
+          const alchemy = yield* Effect.serviceOption(AlchemyContext);
+          if (Option.isSome(alchemy) && alchemy.value.dev) return;
+          yield* assertCloudflareTelemetryCompatibility(fqn, news, bindings);
+        }),
         diff: Effect.fn(function* ({ id, fqn, news: desired, olds, output, newBindings }) {
           const { accountId } = yield* yield* CloudflareEnvironment;
           // Effect-valued `env` entries (tagged Worker classes / resource
@@ -5014,9 +5019,9 @@ export const LiveWorkerProvider = () =>
           const observed = { workerName: name };
           return hasAlchemyWorkerTags(id, settings.tags ?? []) ? observed : Unowned(observed);
         }),
-        precreate: Effect.fn(function* ({ id, news, session, bindings }) {
+        precreate: Effect.fn(function* ({ id, fqn, news, session, bindings }) {
           const { accountId } = yield* yield* CloudflareEnvironment;
-          yield* assertCloudflareTelemetryCompatibility(news as WorkerProps, bindings);
+          yield* assertCloudflareTelemetryCompatibility(fqn, news, bindings);
           const name = yield* createWorkerName(id, news.name);
           // A version worker uploads to its parent's script during
           // reconcile; pre-creating a placeholder script under this
@@ -5574,7 +5579,7 @@ export const LiveWorkerProvider = () =>
             ),
         ),
         reconcile: Effect.fn(function* ({ id, fqn, news, olds, bindings, output, session }) {
-          yield* assertCloudflareTelemetryCompatibility(news, bindings);
+          yield* assertCloudflareTelemetryCompatibility(fqn, news, bindings);
           if (news.preview?.of != null && news.version?.parent != null) {
             return yield* new WorkerPreviewConfigError({
               message: `preview and version cannot be set together. Use preview.of for branch/PR Previews; use version.parent / version.traffic for canaries and gradual rollouts.`,

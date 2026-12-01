@@ -1,16 +1,18 @@
+import { DEFAULT_COMPATIBILITY_DATE } from "@alchemy.run/cloudflare-runtime/core/internal/constants";
 import type { Input } from "alchemy/Input";
 import * as Namespace from "alchemy/Namespace";
+import { isOutput } from "alchemy/Output";
 import type { ResourceBinding } from "alchemy/Resource";
 import * as AlchemyTelemetry from "alchemy/Telemetry";
 /**
  * Cloudflare Workers Observability tracer as a binding layer — the
  * platform-native counterpart of `Axiom.Telemetry`.
  */
+import * as Config from "effect/Config";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { layer as cloudflareTracerLayer } from "./CloudflareTracer.ts";
-import { getCompatibility } from "./Compatibility.ts";
 import { Worker, type WorkerProps } from "./Worker.ts";
 
 /**
@@ -26,13 +28,14 @@ export const MIN_CLOUDFLARE_TRACING_DATE = "2026-07-28";
 export class CloudflareTelemetryCompatibilityError extends Data.TaggedError(
   "CloudflareTelemetryCompatibilityError",
 )<{
+  worker: string;
   date: string;
   minimumDate: string;
 }> {
   override get message() {
     return (
       `Cloudflare.Telemetry() requires compatibility date >= ${this.minimumDate} ` +
-      `(tracing.startActiveSpan). This Worker is pinned to ${this.date}. ` +
+      `(tracing.startActiveSpan). Worker '${this.worker}' is pinned to ${this.date}. ` +
       `Set compatibility: { date: "${this.minimumDate}" } (or later) on the Worker.`
     );
   }
@@ -116,21 +119,50 @@ const logsFromProps = ({ logs = {} }: CloudflareTelemetryProps) =>
   });
 
 /**
- * Fail deploy when `Cloudflare.Telemetry()` is bound and the Worker's
+ * Fail when `Cloudflare.Telemetry()` is bound and the Worker's
  * resolved compatibility date is too old for `tracing.startActiveSpan`.
  *
  * @internal
  */
 export const assertCloudflareTelemetryCompatibility = (
-  news: WorkerProps,
-  bindings: ReadonlyArray<ResourceBinding<Worker["Binding"]>>,
+  worker: string,
+  props: Input<Pick<WorkerProps, "compatibility">>,
+  bindings: Input<ResourceBinding<Worker["Binding"]>[]>,
 ): Effect.Effect<void, CloudflareTelemetryCompatibilityError> => {
-  const hasBind = bindings.some((b) => b.data.observability?.traces != null);
-  if (!hasBind) return Effect.void;
-  const { date } = getCompatibility(news);
+  if (
+    !Array.isArray(bindings) ||
+    isOutput(props) ||
+    Effect.isEffect(props) ||
+    Config.isConfig(props)
+  ) {
+    return Effect.void;
+  }
+  const compatibility = props.compatibility;
+  if (isOutput(compatibility) || Effect.isEffect(compatibility) || Config.isConfig(compatibility)) {
+    return Effect.void;
+  }
+  // A date supplied by an upstream resource may only be known at apply.
+  const inputDate = compatibility?.date;
+  if (inputDate !== undefined && typeof inputDate !== "string") return Effect.void;
+  const date = inputDate ?? DEFAULT_COMPATIBILITY_DATE;
   if (date >= MIN_CLOUDFLARE_TRACING_DATE) return Effect.void;
+  // Ignore unresolved binding payloads. Unrelated fields such as log
+  // destinations can remain unresolved even when the traces binding is known.
+  const hasTraces = bindings.some((binding) => {
+    if (!("data" in binding)) return false;
+    const data = binding.data;
+    if (!("observability" in data)) return false;
+    const observability = data.observability;
+    if (observability == null || !("traces" in observability)) return false;
+    const traces = observability.traces;
+    return (
+      traces != null && !isOutput(traces) && !Effect.isEffect(traces) && !Config.isConfig(traces)
+    );
+  });
+  if (!hasTraces) return Effect.void;
   return Effect.fail(
     new CloudflareTelemetryCompatibilityError({
+      worker,
       date,
       minimumDate: MIN_CLOUDFLARE_TRACING_DATE,
     }),
@@ -146,8 +178,8 @@ export const assertCloudflareTelemetryCompatibility = (
  * `Effect.withSpan` / `Effect.fn` frames nest in that waterfall. Cloudflare
  * owns sampling and export — no OTLP URL, flush, or Wrangler block.
  *
- * Until the global default compatibility date is raised past 2026-07-28,
- * pin `compatibility: { date: "2026-08-25" }` (or later) or deploy fails.
+ * When pinning a compatibility date, use `compatibility: { date: "2026-07-28" }`
+ * or later. Alchemy checks the date during planning and again during apply.
  * `alchemy dev` does not gate the date: what a local Worker records is the
  * local runtime's concern.
  *

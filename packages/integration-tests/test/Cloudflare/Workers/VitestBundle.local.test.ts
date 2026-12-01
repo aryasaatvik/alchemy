@@ -1,5 +1,9 @@
 import * as Cloudflare from "@alchemy.run/cloudflare";
-import { workerBundle } from "@alchemy.run/cloudflare/Workers/Vitest";
+import { CloudflareTelemetryCompatibilityError } from "@alchemy.run/cloudflare/Workers/Telemetry";
+import {
+  workerBundle,
+  type WorkerBundlePluginOptions,
+} from "@alchemy.run/cloudflare/Workers/Vitest";
 import { expect } from "@alchemy.run/test";
 import * as Test from "@alchemy.run/test/Alchemy";
 import { nodeLoaderArgs } from "alchemy/Util/Node";
@@ -23,6 +27,48 @@ const workflowRun = Schema.Struct({
   id: Schema.String,
   status: Schema.Struct({ status: Schema.String, output: Schema.optional(Schema.String) }),
 });
+
+test(
+  "the Workers Vitest plugin validates the pool date when it derives Telemetry bindings",
+  Effect.gen(function* () {
+    const path = yield* Path.Path;
+    const main = path.join(import.meta.dirname, "fixtures/vitest-bundle/telemetry-worker.ts");
+    const load = (date: string, exports?: WorkerBundlePluginOptions["exports"]) =>
+      Effect.acquireUseRelease(
+        Effect.tryPromise(() =>
+          createServer({
+            configFile: false,
+            plugins: [
+              workerBundle({
+                main,
+                stack: { name: "vitest-bundle-telemetry", stage: "test" },
+                compatibility: { ...compatibility, date },
+                exports,
+              }),
+            ],
+            server: { middlewareMode: true, watch: null, ws: false },
+          }),
+        ),
+        (server) =>
+          Effect.tryPromise({
+            try: () => server.environments.ssr.pluginContainer.load(main),
+            catch: (error) => error,
+          }),
+        (server) => Effect.promise(() => server.close()),
+      );
+
+    const error = yield* load("2026-06-19").pipe(Effect.flip);
+    expect(error).toBeInstanceOf(CloudflareTelemetryCompatibilityError);
+    expect(error).toMatchObject({
+      worker: "VitestTelemetry",
+      date: "2026-06-19",
+      minimumDate: "2026-07-28",
+    });
+    expect(yield* load("2026-07-28")).toBeDefined();
+    expect(yield* load("2026-06-19", [])).toBeDefined();
+  }),
+  { tags: ["provider:cloudflare", "provider:cloudflare:worker", "local"], timeout: 60_000 },
+);
 
 test.provider(
   "the Workers Vitest plugin emits a runnable Effect Worker with hosted classes and migrations",

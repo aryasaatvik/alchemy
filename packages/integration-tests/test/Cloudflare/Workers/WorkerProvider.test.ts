@@ -1,10 +1,13 @@
 import * as Cloudflare from "@alchemy.run/cloudflare";
+import { CloudflareEnvironment } from "@alchemy.run/cloudflare/CloudflareEnvironment";
+import { CloudflareTelemetryCompatibilityError } from "@alchemy.run/cloudflare/Workers/Telemetry";
 import { relativeWorkerMain } from "@alchemy.run/cloudflare/Workers/Worker";
 import {
   buildDurableObjectExports,
   encodeDurableObjectTags,
   getDurableObjectBindings,
   getDurableObjectTagMap,
+  LiveWorkerProvider,
   normalizeStateDomains,
   orderObservedWorkerRoutes,
   resolveWorkerDomain,
@@ -21,19 +24,73 @@ import {
 import { describe, expect, test } from "@alchemy.run/test";
 import * as Test from "@alchemy.run/test/Alchemy";
 import { deepEqual } from "alchemy/Diff";
+import * as Provider from "alchemy/Provider";
 import * as Stack from "alchemy/Stack";
 import { Stage } from "alchemy/Stage";
 import { inMemoryState } from "alchemy/State";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as HttpClient from "effect/http/HttpClient";
+import * as Layer from "effect/Layer";
 import * as Result from "effect/Result";
 
 const { test: localTest } = Test.make({ providers: Cloudflare.providers(), dev: true });
+const noCloudAccess = Effect.die("Worker plan validation must not access Cloudflare");
+const { test: planTest } = Test.make({
+  providers: Provider.effect(
+    Cloudflare.Worker,
+    Effect.map(Cloudflare.Worker.Provider, (provider) => ({
+      ...provider,
+      // Exercise the live provider's plan validation without cloud adoption reads.
+      read: undefined,
+    })),
+  ).pipe(
+    Layer.provide(LiveWorkerProvider()),
+    Layer.provide([
+      Layer.succeed(CloudflareEnvironment, noCloudAccess),
+      Layer.succeed(Cloudflare.Credentials, noCloudAccess),
+      Layer.succeed(
+        HttpClient.HttpClient,
+        HttpClient.make(() => noCloudAccess),
+      ),
+    ]),
+  ),
+});
+
+const telemetryWorker = (date: string) =>
+  Cloudflare.Worker(
+    "TracedWorker",
+    { main: import.meta.url, compatibility: { date } },
+    Effect.succeed({}).pipe(Effect.provide(Cloudflare.Telemetry())),
+  );
 
 describe(
   "WorkerProvider",
   { tags: ["unit", "provider:cloudflare", "provider:cloudflare:worker", "local"] },
   () => {
+    planTest.provider("live Worker planning validates the Telemetry date", (stack) =>
+      Effect.gen(function* () {
+        yield* stack.destroy();
+        const error = yield* stack.plan(telemetryWorker("2026-06-19")).pipe(Effect.flip);
+        expect(error).toBeInstanceOf(CloudflareTelemetryCompatibilityError);
+        expect(String(error)).toContain("Worker 'TracedWorker' is pinned to 2026-06-19");
+        expect(
+          (yield* stack.plan(telemetryWorker("2026-07-28"))).resources.TracedWorker.action,
+        ).toBe("create");
+        yield* stack.destroy();
+      }),
+    );
+
+    localTest.provider("dev Worker planning permits the older Telemetry date", (stack) =>
+      Effect.gen(function* () {
+        yield* stack.destroy();
+        expect(
+          (yield* stack.plan(telemetryWorker("2026-06-19"))).resources.TracedWorker.action,
+        ).toBe("create");
+        yield* stack.destroy();
+      }),
+    );
+
     describe("named entrypoint upload metadata", () => {
       const declared = {
         PreviewRenderer: { kind: "entrypoint", shape: {}, services: Context.empty() },

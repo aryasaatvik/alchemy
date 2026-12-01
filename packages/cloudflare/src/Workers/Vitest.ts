@@ -19,6 +19,7 @@ import {
   type EffectEntryExport,
   type WorkerBundleOptions,
 } from "./Sources/Rolldown.ts";
+import { assertCloudflareTelemetryCompatibility } from "./Telemetry.ts";
 import { isWorker } from "./Worker.ts";
 
 export type { EffectEntryExport } from "./Sources/Rolldown.ts";
@@ -61,17 +62,24 @@ const readWorker = async (
       Effect.provide(makeEntrypointLayer(Self, entrypoint)),
       // Read metadata before crossing into Promise code. Resources are proxies
       // whose missing properties, including `then`, resolve to callable Outputs.
-      Effect.map((worker) => {
-        if (!isWorker(worker) || worker.Props?.isExternal || worker.Props?.exports === undefined) {
+      Effect.flatMap(
+        Effect.fnUntraced(function* (worker) {
+          if (isWorker(worker)) {
+            const props = worker.Props;
+            if (props && !props.isExternal && props.exports !== undefined) {
+              const context = yield* StackContext;
+              return {
+                id: worker.LogicalId,
+                exports: describeEffectExports(props.exports),
+                build: props.build,
+                rules: props.rules,
+                bindings: context.bindings[worker.FQN] ?? [],
+              };
+            }
+          }
           throw new Error(`Expected an Effect Worker default export in ${main}`);
-        }
-        return {
-          id: worker.LogicalId,
-          exports: describeEffectExports(worker.Props.exports),
-          build: worker.Props.build,
-          rules: worker.Props.rules,
-        };
-      }),
+        }),
+      ),
       Effect.provideService(StackContext, { ...stack, resources: {}, bindings: {}, actions: {} }),
       Effect.provideService(Stage, stack.stage),
       Effect.provideService(
@@ -95,8 +103,10 @@ const readWorker = async (
  * environment using the project's Vite resolution and defines. It evaluates
  * the declaration with the stack identity, local platform services and
  * process configuration. Alchemy supplies no resource providers or state
- * store. Configure test bindings in the pool. Use `exports` if the host
- * process cannot evaluate the declaration.
+ * store. The declaration's `Cloudflare.Telemetry()` binding is checked against
+ * the pool compatibility date. Configure test bindings in the pool. Use
+ * `exports` if the host process cannot evaluate the declaration. This skips
+ * declaration-derived validation.
  * Restart Vitest after changing the declaration or its SQL migrations.
  * The Workers pool scans the original source for named exports. List
  * generated names in `additionalExports` if the pool cannot infer their
@@ -190,9 +200,20 @@ export const workerBundle = (options: WorkerBundlePluginOptions): Plugin => {
                 { cause },
               );
             })
-          : { id: main, exports: options.exports, build: undefined, rules: undefined };
+          : {
+              id: main,
+              exports: options.exports,
+              build: undefined,
+              rules: undefined,
+              bindings: [],
+            };
       const { files } = await Effect.runPromise(
         Effect.gen(function* () {
+          yield* assertCloudflareTelemetryCompatibility(
+            worker.id,
+            { compatibility: options.compatibility },
+            worker.bindings,
+          );
           const bundler = yield* WorkerBundle;
           const build = options.build ?? worker.build;
           return yield* bundler.build({
