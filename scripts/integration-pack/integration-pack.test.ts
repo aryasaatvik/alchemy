@@ -154,7 +154,7 @@ describe("integration package graph", () => {
   test("returns the complete current closure in dependency order", async () => {
     const closure = await integrationClosure(repositoryRoot);
     const names = closure.map((workspace) => workspace.name);
-    expect(names).toHaveLength(24);
+    expect(names).toHaveLength(26);
     const aws = closure.find(({ name }) => name === "@alchemy.run/aws")!.manifest;
     expect(aws.dependencies?.["@alchemy.run/cloudflare"]).toBeUndefined();
     expect(aws.peerDependencies?.["@alchemy.run/cloudflare"]).toBeDefined();
@@ -169,6 +169,7 @@ describe("integration package graph", () => {
       "@alchemy.run/drizzle",
       "@alchemy.run/sql",
       "@distilled.cloud/s3",
+      "@distilled.cloud/turbopuffer",
     ])
       expect(names).toContain(required);
     expect(names).not.toContain("@alchemy.run/domain");
@@ -231,6 +232,29 @@ describe("integration build provenance", () => {
           JSON.stringify({ name: `@alchemy.run/${name}`, version: "1.0.0" }),
         );
       }
+      // A Distilled entrypoint builds through the submodule's own scripts, stubbed as no-ops.
+      const distilledRoot = join(directory, "submodules", "distilled");
+      const turbopuffer = join(distilledRoot, "packages", "turbopuffer");
+      await mkdir(join(turbopuffer, "src"), { recursive: true });
+      await mkdir(join(distilledRoot, "scripts"), { recursive: true });
+      for (const script of ["bundle-lib.ts", "strip-lib-docs.ts"])
+        await writeFile(join(distilledRoot, "scripts", script), "export {};\n");
+      await writeFile(
+        join(turbopuffer, "package.json"),
+        JSON.stringify({
+          name: "@distilled.cloud/turbopuffer",
+          version: "1.0.0",
+          files: ["lib"],
+        }),
+      );
+      await writeFile(join(turbopuffer, "src", "index.ts"), "export {};\n");
+      await writeFile(
+        join(turbopuffer, "tsconfig.json"),
+        JSON.stringify({
+          compilerOptions: { outDir: "lib", rootDir: "src" },
+          files: ["src/index.ts"],
+        }),
+      );
       const packageDirectory = join(directory, "packages", "alchemy");
       await mkdir(join(packageDirectory, "scripts"), { recursive: true });
       await writeFile(
@@ -242,7 +266,7 @@ describe("integration build provenance", () => {
       );
       await writeFile(
         join(directory, "pnpm-workspace.yaml"),
-        'packages: ["packages/*"]\noverrides: { effect: "4.0.5" }\n',
+        'packages: ["packages/*", "submodules/distilled/packages/*"]\noverrides: { effect: "4.0.5" }\n',
       );
       await writeFile(join(directory, ".gitignore"), "artifacts/\nnode_modules\n");
       await symlink(join(repositoryRoot, "node_modules"), join(directory, "node_modules"), "dir");
@@ -315,11 +339,16 @@ await Bun.write(path, JSON.stringify(manifest));
           quiet: true,
         }),
       ).toBe(before);
-      expect(
-        await Bun.file(
-          join(directory, "artifacts", ".integration-pack-cache", "index.json"),
-        ).exists(),
-      ).toBe(false);
+      // The Distilled stub packs before the refused build; nothing from that build is cached.
+      const cacheIndex = Bun.file(
+        join(directory, "artifacts", ".integration-pack-cache", "index.json"),
+      );
+      const cachedNames = (await cacheIndex.exists())
+        ? Object.values((await cacheIndex.json()) as Record<string, { readonly name: string }>).map(
+            ({ name }) => name,
+          )
+        : [];
+      expect(cachedNames).not.toContain("alchemy");
     } finally {
       await rm(directory, { recursive: true, force: true });
     }

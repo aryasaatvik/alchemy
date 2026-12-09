@@ -5,7 +5,11 @@ import type { PackageManifest, WorkspacePackage } from "./types.ts";
 
 const dependencySections = ["dependencies", "optionalDependencies", "peerDependencies"] as const;
 
-/** Explicit application integrations; core remains provider-free. */
+/**
+ * Explicit application integrations; core remains provider-free. A Distilled SDK the
+ * application imports directly ships here too: its bundle imports `@distilled.cloud/core`
+ * internals by build-local names, so only a core from the same build satisfies it.
+ */
 export const integrationEntrypoints = [
   "alchemy",
   "@alchemy.run/aws",
@@ -17,6 +21,7 @@ export const integrationEntrypoints = [
   "@alchemy.run/docker",
   "@alchemy.run/acme",
   "@alchemy.run/sql",
+  "@distilled.cloud/turbopuffer",
 ] as const;
 
 interface PnpmWorkspace {
