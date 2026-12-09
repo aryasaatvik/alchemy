@@ -75,6 +75,9 @@ export class InvalidContainerRuntime extends Data.TaggedError("InvalidContainerR
 
 const RUNTIME_PATTERN = /^(node|bun)(\d+(?:\.\d+){0,2})?$/;
 
+// `platformModule` resolves on read: hosts that evaluate this module through a
+// Vite module runner under Bun cannot serve `import.meta.resolve`, and most
+// importers never build an image.
 const bunSettings = (version: string): ContainerRuntimeSettings => ({
   preset: "bun",
   baseImage: `oven/bun:${version}`,
@@ -82,7 +85,9 @@ const bunSettings = (version: string): ContainerRuntimeSettings => ({
   conditions: BUN_CONDITION_NAMES,
   external: ["bun", "bun:*"],
   installPackages: ["bun", "add"],
-  platformModule: import.meta.resolve("alchemy/Runtime/ContainerBun"),
+  get platformModule() {
+    return import.meta.resolve("alchemy/Runtime/ContainerBun");
+  },
   compatibilityBootstrap: { server: makeServerBootstrap, job: makeJobBootstrap },
 });
 
@@ -94,7 +99,9 @@ const nodeSettings = (version: string): ContainerRuntimeSettings => ({
   // Installed into the image by hosts whose program opens terminals.
   external: [NODE_PTY_PACKAGE],
   installPackages: ["npm", "install"],
-  platformModule: import.meta.resolve("alchemy/Runtime/ContainerNode"),
+  get platformModule() {
+    return import.meta.resolve("alchemy/Runtime/ContainerNode");
+  },
 });
 
 /**
