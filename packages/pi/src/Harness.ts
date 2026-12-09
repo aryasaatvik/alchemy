@@ -14,6 +14,7 @@ import type { ToolSpec, ToolTagService } from "@alchemy.run/ai/Tool";
 import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
 import {
+  CompactionTask,
   createRegistry,
   defineDoc,
   GenerationTask,
@@ -37,6 +38,7 @@ import {
   type EntryRecord,
   type HarnessInspection,
   type HarnessSettings,
+  type Report,
   type SettledSubmissionRecord,
   type Submission as PiSubmission,
   type SubmissionRecord,
@@ -118,6 +120,16 @@ export interface HarnessOptions<
   readonly extensions?: Extensions;
   /** Pi's run policy: retries, compaction, tool execution, queue modes. */
   readonly settings?: Omit<HarnessSettings, "extensions">;
+  /**
+   * Runs before the harness opens on an instance, each time it opens: a
+   * failure fails the open, and the next call tries again.
+   */
+  readonly prepare?: Effect.Effect<void, unknown, RuntimeContext>;
+  /**
+   * Receives what Pi reports without failing the call that hit it: a hook
+   * that threw, a task that faulted, a failed session.
+   */
+  readonly onReport?: (report: Report) => Effect.Effect<void, never, RuntimeContext>;
   /**
    * What the session of each conversation acts as, by conversation id: what
    * a model's middleware is answered with on each round.
@@ -676,11 +688,18 @@ export const Harness = <
         const piExtensions: PiExtension[] = extensions.map(({ extension, impl, tools }) => {
           const sections: PromptSection[] = [
             ...Object.entries(extension.spec.sections ?? {}).map(([key, text]) =>
-              section(key, () => text),
+              typeof text === "string"
+                ? section(key, () => text)
+                : section(key, () => text.text, { tag: text.tag }),
             ),
-            ...Object.entries(impl?.sections ?? {}).map(([key, render]) =>
-              section(key, (input) => runHook(render({ conversationId: input.conversationId }))),
-            ),
+            ...Object.entries(impl?.sections ?? {}).map(([key, entry]) => {
+              const { render, tag } = typeof entry === "function" ? { render: entry } : entry;
+              return section(
+                key,
+                (input) => runHook(render({ conversationId: input.conversationId })),
+                tag === undefined ? undefined : { tag },
+              );
+            }),
           ];
           const hooks: HookRegistration[] = [];
           const toolHooks = impl?.hooks;
@@ -711,6 +730,13 @@ export const Harness = <
                 ...(toolHooks.onYield
                   ? { onYield: (answer) => runHook(toolHooks.onYield!(answer)) }
                   : {}),
+              }),
+            );
+          }
+          if (toolHooks?.beforeCompact) {
+            hooks.push(
+              hook(CompactionTask, {
+                beforeCompact: (compaction) => runHook(toolHooks.beforeCompact!(compaction)),
               }),
             );
           }
@@ -816,7 +842,10 @@ export const Harness = <
         const defaultExtensions = [baseExtension, ...piExtensions];
 
         opened = Effect.runPromiseWith(base)(
-          Effect.all([buildModels, storage.open(prefix), buildServers]).pipe(
+          Effect.andThen(
+            options.prepare ?? Effect.void,
+            Effect.all([buildModels, storage.open(prefix), buildServers]),
+          ).pipe(
             Effect.flatMap(([piModels, piStorage, mcp]) =>
               Effect.map(buildCodemode(mcp), (built) => [piModels, piStorage, built, mcp] as const),
             ),
@@ -853,6 +882,12 @@ export const Harness = <
                                 envFor({ ...target, instanceId: storage.id }, shellEnv),
                               ).pipe(Effect.catch((error) => Effect.die(new Error(error.message)))),
                             ),
+                        }),
+                    ...(options.onReport === undefined
+                      ? {}
+                      : {
+                          onReport: (report: Report) =>
+                            void Effect.runPromiseWith(base)(options.onReport!(report)),
                         }),
                     // With `onWake`, Pi arms no timers of its own: the
                     // instance's alarm wakes it (see `arm`).

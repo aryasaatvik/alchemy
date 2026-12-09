@@ -1,6 +1,11 @@
 import type { Sandbox } from "@alchemy.run/ai/Sandbox";
 import type { AssistantMessage, Message } from "@earendil-works/pi-ai";
-import type { JsonObject, ToolExecutionResult, ToolHookCall } from "@earendil-works/pi-durable";
+import type {
+  CompactionHooks,
+  JsonObject,
+  ToolExecutionResult,
+  ToolHookCall,
+} from "@earendil-works/pi-durable";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
@@ -10,10 +15,20 @@ import type { AnyTool, ToolRequirements, ToolServices } from "./Tool.ts";
 
 const ExtensionTypeId = "~alchemy/Pi/Extension" as const;
 
+/**
+ * How a section joins the system prompt. Pi wraps each in a tag named by its
+ * key; `tag: false` puts its text in as it is.
+ */
+export interface SectionOptions {
+  readonly tag?: boolean;
+}
+
 /** What an extension declares: its static prompt sections and the tools it brings. */
 export interface ExtensionSpec {
   /** System prompt sections that never change, by key. */
-  readonly sections?: Readonly<Record<string, string>>;
+  readonly sections?: Readonly<
+    Record<string, string | ({ readonly text: string } & SectionOptions)>
+  >;
   /** Tools that come with the extension: enabled where it is selected. */
   readonly tools?: ReadonlyArray<AnyTool>;
 }
@@ -26,6 +41,11 @@ export interface SectionInput {
   readonly conversationId: ConversationId;
 }
 
+/** Renders a dynamic section; `undefined` leaves it out. */
+export type SectionRender = (
+  input: SectionInput,
+) => Effect.Effect<string | undefined, never, ExtensionServices>;
+
 /**
  * What an extension does: sections rendered before each model request,
  * and hooks on the harness's tool calls and generations. Every function
@@ -33,10 +53,7 @@ export interface SectionInput {
  */
 export interface ExtensionImpl {
   readonly sections?: Readonly<
-    Record<
-      string,
-      (input: SectionInput) => Effect.Effect<string | undefined, never, ExtensionServices>
-    >
+    Record<string, SectionRender | ({ readonly render: SectionRender } & SectionOptions)>
   >;
   readonly hooks?: {
     /** Block a call (`Pi.block(reason)`) or rewrite its arguments. */
@@ -68,6 +85,17 @@ export interface ExtensionImpl {
     readonly onYield?: (
       answer: AssistantMessage,
     ) => Effect.Effect<{ readonly continue: string } | undefined, never, ExtensionServices>;
+    /**
+     * Before Pi summarizes older entries: decline the compaction, or give
+     * the summary yourself.
+     */
+    readonly beforeCompact?: (
+      compaction: Parameters<CompactionHooks["beforeCompact"]>[0],
+    ) => Effect.Effect<
+      { readonly decline: true } | { readonly summary: string } | undefined,
+      never,
+      ExtensionServices
+    >;
   };
 }
 
