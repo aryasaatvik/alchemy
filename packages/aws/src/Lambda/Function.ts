@@ -93,6 +93,14 @@ import {
 } from "./InvocationDeadline.ts";
 import type { RuntimeAlias } from "./RuntimeAlias.ts";
 import {
+  DefaultRuntimeManagementConfig,
+  isSameRuntimeManagementConfig,
+  managesRuntime,
+  observeRuntimeManagementConfig,
+  syncRuntimeManagementConfig,
+  type RuntimeManagementConfig,
+} from "./RuntimeManagementConfig.ts";
+import {
   deleteSecretEnv,
   parameterArn,
   SECRET_ENV,
@@ -101,14 +109,6 @@ import {
   splitSecretEnv,
   syncSecretEnv,
 } from "./SecretEnv.ts";
-import {
-  DefaultRuntimeManagementConfig,
-  isSameRuntimeManagementConfig,
-  managesRuntime,
-  observeRuntimeManagementConfig,
-  syncRuntimeManagementConfig,
-  type RuntimeManagementConfig,
-} from "./RuntimeManagementConfig.ts";
 
 export class LambdaFunctionInvalidProps extends Data.TaggedError("LambdaFunctionInvalidProps")<{
   readonly message: string;

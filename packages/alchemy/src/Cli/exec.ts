@@ -259,11 +259,12 @@ const makeExec = () => {
     yield* forwardSidecarLogs;
     // Single-pass runs park nothing. Otherwise Node reloads the stack graph in
     // this process; Bun exits for the supervisor to respawn (see above).
-    const run = (yield* devOnce) || !(yield* devWatch)
-      ? devKeepAlive(runDev(options))
-      : process.versions.bun !== undefined
-        ? runBunDevWatcher(options)
-        : runNodeDevWatcher(options);
+    const run =
+      (yield* devOnce) || !(yield* devWatch)
+        ? devKeepAlive(runDev(options))
+        : process.versions.bun !== undefined
+          ? runBunDevWatcher(options)
+          : runNodeDevWatcher(options);
     // `alchemy dev` supervises this process. If it is SIGKILLed, nothing
     // signals this one, so stop (finalizers included) once it is gone (#3369).
     return yield* Effect.raceFirst(

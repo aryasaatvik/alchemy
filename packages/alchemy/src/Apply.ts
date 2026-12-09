@@ -606,9 +606,7 @@ const executePlan = Effect.fn(function* (
     if (cached !== undefined) return cached;
     const result =
       node.action === "noop" &&
-      (isActionNode(node) ||
-        plan.cycles.has(fqn) ||
-        resourceUpstreamFqns(node).every(isSettled));
+      (isActionNode(node) || plan.cycles.has(fqn) || resourceUpstreamFqns(node).every(isSettled));
     settled.set(fqn, result);
     return result;
   };

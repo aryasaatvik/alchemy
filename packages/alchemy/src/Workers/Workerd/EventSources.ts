@@ -50,22 +50,20 @@ export const listenQueue = Effect.fn(function* <Body, Req>(
       // A message the handler settles itself is left alone; the rest are
       // settled together once the handler finishes.
       const unsettled = new Set(batch.messages);
-      const messages = batch.messages.map(
-        (message): QueueMessage<Body> => ({
-          id: message.id,
-          timestamp: message.timestamp,
-          attempts: message.attempts,
-          body: message.body,
-          ack() {
-            message.ack();
-            unsettled.delete(message);
-          },
-          retry(retryOptions) {
-            message.retry(retryOptions);
-            unsettled.delete(message);
-          },
-        }),
-      );
+      const messages = batch.messages.map((message): QueueMessage<Body> => ({
+        id: message.id,
+        timestamp: message.timestamp,
+        attempts: message.attempts,
+        body: message.body,
+        ack() {
+          message.ack();
+          unsettled.delete(message);
+        },
+        retry(retryOptions) {
+          message.retry(retryOptions);
+          unsettled.delete(message);
+        },
+      }));
       const settleRemaining = (settlement: "ack" | "retry") =>
         Effect.sync(() => {
           for (const message of unsettled) {
