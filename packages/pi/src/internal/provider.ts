@@ -23,6 +23,10 @@ import type {
 } from "@earendil-works/pi-ai";
 import { createProvider } from "@earendil-works/pi-ai/models";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai/utils/event-stream";
+import {
+  applyOpenRouterReportedCost,
+  type OpenRouterUsageAccounting,
+} from "@earendil-works/pi-ai/utils/openrouter-cost";
 import type { RuntimeContext } from "alchemy/RuntimeContext";
 import { LanguageModel, Tool as AiTool, type Prompt, type Response, type Toolkit } from "effect/ai";
 import * as Effect from "effect/Effect";
@@ -55,20 +59,39 @@ const emptyUsage = (): Usage => ({
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 });
 
+/**
+ * Pi counts `input` without cache reads and writes, and `totalTokens` as
+ * every token the call processed.
+ */
 const usageOf = (usage: Response.Usage): Usage => {
-  const input = usage.inputTokens.total ?? usage.inputTokens.uncached ?? 0;
+  const cacheRead = usage.inputTokens.cacheRead ?? 0;
+  const cacheWrite = usage.inputTokens.cacheWrite ?? 0;
+  const input =
+    usage.inputTokens.uncached ??
+    Math.max(0, (usage.inputTokens.total ?? 0) - cacheRead - cacheWrite);
   const output = usage.outputTokens.total ?? 0;
   return {
     ...emptyUsage(),
     input,
     output,
-    cacheRead: usage.inputTokens.cacheRead ?? 0,
-    cacheWrite: usage.inputTokens.cacheWrite ?? 0,
+    cacheRead,
+    cacheWrite,
     ...(usage.outputTokens.reasoning !== undefined
       ? { reasoning: usage.outputTokens.reasoning }
       : {}),
-    totalTokens: input + output,
+    totalTokens: input + output + cacheRead + cacheWrite,
   };
+};
+
+/** OpenRouter's accounting, as its Effect provider files it on the finish part. */
+const openRouterUsageOf = (
+  metadata: Response.FinishPartEncoded["metadata"],
+): OpenRouterUsageAccounting | undefined => {
+  const openrouter = metadata?.openrouter;
+  if (openrouter === null || typeof openrouter !== "object" || Array.isArray(openrouter)) return;
+  const usage = (openrouter as Record<string, unknown>).usage;
+  if (usage === null || typeof usage !== "object" || Array.isArray(usage)) return;
+  return usage as unknown as OpenRouterUsageAccounting;
 };
 
 const stopOf = (
@@ -287,8 +310,15 @@ const streamWith =
             push({ type: "toolcall_end", contentIndex: index, toolCall: call, partial });
             return;
           }
+          case "response-metadata": {
+            if (part.id !== undefined) partial.responseId = part.id;
+            if (part.modelId !== undefined) partial.responseModel = part.modelId;
+            return;
+          }
           case "finish": {
             partial.usage = usageOf(part.usage as Response.Usage);
+            const reported = openRouterUsageOf(part.metadata);
+            if (reported !== undefined) applyOpenRouterReportedCost(partial.usage, reported);
             partial.stopReason = stopOf(part.reason);
             // Pi has no stop reason for a model that would not answer: kept as the model said it.
             if (part.reason === "content-filter") partial.rawStopReason = part.reason;
