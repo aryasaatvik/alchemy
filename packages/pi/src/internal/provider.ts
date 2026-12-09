@@ -6,13 +6,14 @@
  *
  * @internal
  */
-import type { ModelOptions } from "@alchemy.run/ai/Model";
+import { ThinkingLevel, type ModelOptions } from "@alchemy.run/ai/Model";
 import type {
   AssistantMessage,
   AssistantMessageEvent,
   Message,
   Model,
   Provider,
+  SimpleStreamOptions,
   StopReason,
   TextContent,
   ThinkingContent,
@@ -121,6 +122,45 @@ const systemOf = (messages: ReadonlyArray<Message>) => {
   return { prompt: [...text, ...sections.values()].join("\n\n"), tools: [...tools.values()] };
 };
 
+/**
+ * Provider metadata of reasoning and tool-call parts (thinking signatures,
+ * item ids) is kept on Pi's message as JSON in its signature fields, and
+ * given back to the model as the prompt part's options.
+ */
+const optionsOf = (signature: string | undefined): { options?: Prompt.ProviderOptions } => {
+  if (signature === undefined) return {};
+  try {
+    const options: unknown = JSON.parse(signature);
+    return options !== null && typeof options === "object" && !Array.isArray(options)
+      ? { options: options as Prompt.ProviderOptions }
+      : {};
+  } catch {
+    return {};
+  }
+};
+
+/** Each provider's metadata merged into what was kept for the part so far. */
+const mergeMetadata = (
+  kept: Record<string, unknown>,
+  metadata: Response.ProviderMetadata | undefined,
+) => {
+  for (const [provider, value] of Object.entries(metadata ?? {})) {
+    const before = kept[provider];
+    kept[provider] =
+      value !== null &&
+      typeof value === "object" &&
+      !Array.isArray(value) &&
+      before !== null &&
+      typeof before === "object" &&
+      !Array.isArray(before)
+        ? { ...before, ...value }
+        : value;
+  }
+};
+
+const signatureOf = (kept: Record<string, unknown>) =>
+  Object.keys(kept).length === 0 ? undefined : JSON.stringify(kept);
+
 const promptOf = (messages: ReadonlyArray<Message>): Prompt.RawInput => {
   const { prompt } = systemOf(messages);
   const out: Array<Prompt.MessageEncoded> = [];
@@ -142,23 +182,31 @@ const promptOf = (messages: ReadonlyArray<Message>): Prompt.RawInput => {
                 ),
         });
         break;
-      case "assistant":
+      case "assistant": {
+        // Signatures are only this adapter's JSON on answers it streamed.
+        const ours = message.api === API;
         out.push({
           role: "assistant",
           content: message.content.map((part) =>
             part.type === "text"
               ? { type: "text" as const, text: part.text }
               : part.type === "thinking"
-                ? { type: "reasoning" as const, text: part.thinking }
+                ? {
+                    type: "reasoning" as const,
+                    text: part.thinking,
+                    ...(ours ? optionsOf(part.thinkingSignature) : {}),
+                  }
                 : {
                     type: "tool-call" as const,
                     id: part.id,
                     name: part.name,
                     params: part.arguments,
+                    ...(ours ? optionsOf(part.thoughtSignature) : {}),
                   },
           ),
         });
         break;
+      }
       case "toolResult":
         out.push({
           role: "tool",
@@ -204,7 +252,7 @@ const streamWith =
   (
     model: Model<string>,
     context: TranscriptContext,
-    options?: { readonly signal?: AbortSignal; readonly sessionId?: string },
+    options?: Pick<SimpleStreamOptions, "signal" | "sessionId" | "reasoning">,
   ) => {
     const events = createAssistantMessageEventStream();
     const partial: AssistantMessage = {
@@ -219,6 +267,18 @@ const streamWith =
     };
     const indexOf = new Map<string, number>();
     const argumentText = new Map<string, string>();
+    const metadataOf = new Map<number, Record<string, unknown>>();
+    /** Keep a part's provider metadata on its Pi content. */
+    const keep = (index: number, metadata: Response.ProviderMetadata | undefined) => {
+      if (metadata === undefined) return;
+      const kept = metadataOf.get(index) ?? {};
+      metadataOf.set(index, kept);
+      mergeMetadata(kept, metadata);
+      const signature = signatureOf(kept);
+      const content = partial.content[index]!;
+      if (content.type === "thinking") content.thinkingSignature = signature;
+      else if (content.type === "toolCall") content.thoughtSignature = signature;
+    };
     const push = (event: AssistantMessageEvent) => events.push(event);
 
     const onPart = (part: Response.StreamPartEncoded) =>
@@ -248,6 +308,7 @@ const streamWith =
               `thinking:${part.id}`,
               partial.content.push({ type: "thinking", thinking: "" }) - 1,
             );
+            keep(indexOf.get(`thinking:${part.id}`)!, part.metadata);
             push({
               type: "thinking_start",
               contentIndex: indexOf.get(`thinking:${part.id}`)!,
@@ -259,12 +320,14 @@ const streamWith =
             const index = indexOf.get(`thinking:${part.id}`);
             if (index === undefined) return;
             (partial.content[index] as ThinkingContent).thinking += part.delta;
+            keep(index, part.metadata);
             push({ type: "thinking_delta", contentIndex: index, delta: part.delta, partial });
             return;
           }
           case "reasoning-end": {
             const index = indexOf.get(`thinking:${part.id}`);
             if (index === undefined) return;
+            keep(index, part.metadata);
             const content = (partial.content[index] as ThinkingContent).thinking;
             push({ type: "thinking_end", contentIndex: index, content, partial });
             return;
@@ -278,6 +341,7 @@ const streamWith =
                 arguments: {},
               }) - 1;
             indexOf.set(`tool:${part.id}`, index);
+            keep(index, part.metadata);
             push({ type: "toolcall_start", contentIndex: index, partial });
             return;
           }
@@ -307,6 +371,7 @@ const streamWith =
             }
             const call = partial.content[index] as PiToolCall;
             call.arguments = args;
+            keep(index, part.metadata);
             push({ type: "toolcall_end", contentIndex: index, toolCall: call, partial });
             return;
           }
@@ -344,7 +409,9 @@ const streamWith =
       .pipe(
         Stream.runForEach((part) => onPart(part as unknown as Response.StreamPartEncoded)),
       ) as Effect.Effect<void, unknown>;
-    const request = round === undefined ? streamed : round(options?.sessionId)(streamed);
+    const request = (round === undefined ? streamed : round(options?.sessionId)(streamed)).pipe(
+      Effect.provideService(ThinkingLevel, options?.reasoning),
+    );
 
     push({ type: "start", partial });
     void run(request, options?.signal).then((exit) => {
@@ -399,7 +466,7 @@ export const makeProvider = (
         baseUrl: "",
         input: options.images ? ["text", "image"] : ["text"],
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-        reasoning: false,
+        reasoning: options.reasoning ?? false,
         contextWindow: options.contextWindow ?? 128_000,
         maxTokens: options.maxTokens ?? 8192,
       },

@@ -18,7 +18,27 @@ export interface ModelOptions {
   readonly maxTokens?: number;
   /** Whether the model accepts images. @default false */
   readonly images?: boolean;
+  /**
+   * Whether the model reasons before it answers. A harness offers thinking
+   * levels only on a model that does.
+   *
+   * @default false
+   */
+  readonly reasoning?: boolean;
 }
+
+/** How hard a conversation asks its model to think. */
+export type ThinkingLevelValue = "minimal" | "low" | "medium" | "high" | "xhigh";
+
+/**
+ * The thinking level of the conversation a round runs for, or `undefined`
+ * when it asks for none. A harness provides it around each round, so a
+ * model's middleware or `LanguageModel` Layer can map it onto its
+ * provider's parameters.
+ */
+export const ThinkingLevel = Context.Reference<ThinkingLevelValue | undefined>("AI.ThinkingLevel", {
+  defaultValue: () => undefined,
+});
 
 /**
  * A model a harness can run conversations on, named once and backed by an

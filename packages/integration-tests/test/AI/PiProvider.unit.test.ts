@@ -1,33 +1,63 @@
+import { ThinkingLevel } from "@alchemy.run/ai/Model";
 import { makeProvider } from "@alchemy.run/pi/internal/provider";
 import { describe, expect, test } from "@alchemy.run/test";
-import type { AssistantMessage, Message } from "@earendil-works/pi-ai";
-import { LanguageModel, type Response } from "effect/ai";
+import { LanguageModel, type Prompt, type Response } from "effect/ai";
 import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";
 
 const tags = ["unit", "provider:pi"];
+
+type Provider = ReturnType<typeof makeProvider>;
+type Transcript = Parameters<Provider["streamSimple"]>[1];
+type SimpleStreamOptions = NonNullable<Parameters<Provider["streamSimple"]>[2]>;
+type Message = Transcript["messages"][number];
+type AssistantMessage = Extract<Message, { role: "assistant" }>;
+type Content = AssistantMessage["content"][number];
+type ThinkingContent = Extract<Content, { type: "thinking" }>;
+type ToolCall = Extract<Content, { type: "toolCall" }>;
 
 const usage = {
   inputTokens: { uncached: 70, total: 100, cacheRead: 20, cacheWrite: 10 },
   outputTokens: { total: 5, text: 5, reasoning: undefined },
 };
 
+interface Seen {
+  prompt?: Prompt.Prompt;
+  level?: string | undefined;
+}
+
 /** The message Pi records when a model streams `parts` for `messages`. */
 const answer = (
   parts: ReadonlyArray<Response.StreamPartEncoded>,
   messages: ReadonlyArray<Message> = [{ role: "user", content: "Hi", timestamp: 0 }],
+  options: SimpleStreamOptions = {},
+  seen: Seen = {},
 ) =>
   Effect.gen(function* () {
     const languageModel = yield* LanguageModel.make({
       generateText: () => Effect.die("unused"),
-      streamText: () => Stream.fromIterable(parts),
+      streamText: (request) =>
+        Stream.unwrap(
+          Effect.gen(function* () {
+            seen.prompt = request.prompt;
+            seen.level = yield* ThinkingLevel;
+            return Stream.fromIterable(parts);
+          }),
+        ),
     });
-    const provider = makeProvider("fake", languageModel, (effect) =>
-      Effect.runPromiseExit(effect as Effect.Effect<never, never>),
+    const provider = makeProvider(
+      "fake",
+      languageModel,
+      (effect) => Effect.runPromiseExit(effect as Effect.Effect<never, never>),
+      { reasoning: true },
     );
     const [model] = provider.getModels();
     return yield* Effect.promise(async (): Promise<AssistantMessage> => {
-      for await (const event of provider.streamSimple(model!, { messages: [...messages] })) {
+      for await (const event of provider.streamSimple(
+        model!,
+        { messages: [...messages] } as unknown as Transcript,
+        options,
+      )) {
         if (event.type === "done") return event.message;
         if (event.type === "error") return event.error;
       }
@@ -75,7 +105,7 @@ describe("what a Pi answer records from an Effect model", { tags }, () => {
 
   test.effect("OpenRouter's billed cost becomes the total", () =>
     Effect.gen(function* () {
-      const billed = (openrouterUsage: object) =>
+      const billed = (openrouterUsage: Record<string, Prompt.ProviderOptions[string]>) =>
         answer([
           {
             type: "finish",
@@ -105,3 +135,90 @@ describe("what a Pi answer records from an Effect model", { tags }, () => {
     }),
   );
 });
+
+describe("how a Pi answer thinks with an Effect model", { tags }, () => {
+  const signed = { anthropic: { info: { type: "thinking", signature: "sig-1" } } } as const;
+  const thought = { google: { thoughtSignature: "tool-sig" } } as const;
+
+  test.effect("reasoning and tool-call metadata are kept and given back on the next turn", () =>
+    Effect.gen(function* () {
+      const message = yield* answer([
+        { type: "reasoning-start", id: "r" },
+        { type: "reasoning-delta", id: "r", delta: "Hm.", metadata: signed },
+        { type: "reasoning-end", id: "r" },
+        { type: "tool-call", id: "call-1", name: "wait", params: {}, metadata: thought },
+        { type: "finish", reason: "tool-calls", usage },
+      ]);
+      const thinking = message.content[0] as ThinkingContent;
+      const call = message.content[1] as ToolCall;
+      expect(JSON.parse(thinking.thinkingSignature!)).toEqual(signed);
+      expect(JSON.parse(call.thoughtSignature!)).toEqual(thought);
+
+      const seen: Seen = {};
+      yield* answer(
+        [{ type: "finish", reason: "stop", usage }],
+        [{ role: "user", content: "Hi", timestamp: 0 }, message],
+        {},
+        seen,
+      );
+      const replayed = seen.prompt!.content.find((m) => m.role === "assistant")!;
+      expect(replayed.content).toMatchObject([
+        { type: "reasoning", text: "Hm.", options: signed },
+        { type: "tool-call", id: "call-1", options: thought },
+      ]);
+    }),
+  );
+
+  test.effect("signatures from another provider's answers are not given back", () =>
+    Effect.gen(function* () {
+      const seen: Seen = {};
+      yield* answer(
+        [{ type: "finish", reason: "stop", usage }],
+        [
+          { role: "user", content: "Hi", timestamp: 0 },
+          {
+            role: "assistant",
+            api: "anthropic-messages",
+            provider: "anthropic",
+            model: "claude",
+            content: [{ type: "thinking", thinking: "Hm.", thinkingSignature: "raw" }],
+            usage: message0.usage,
+            stopReason: "stop",
+            timestamp: 0,
+          },
+        ],
+        {},
+        seen,
+      );
+      const replayed = seen.prompt!.content.find((m) => m.role === "assistant")!;
+      expect(replayed.content[0]).not.toHaveProperty("options.anthropic");
+    }),
+  );
+
+  test.effect("the conversation's thinking level reaches the model", () =>
+    Effect.gen(function* () {
+      const seen: Seen = {};
+      yield* answer(
+        [{ type: "finish", reason: "stop", usage }],
+        undefined,
+        { reasoning: "high" },
+        seen,
+      );
+      expect(seen.level).toBe("high");
+      const unset: Seen = {};
+      yield* answer([{ type: "finish", reason: "stop", usage }], undefined, {}, unset);
+      expect(unset.level).toBeUndefined();
+    }),
+  );
+});
+
+const message0 = {
+  usage: {
+    input: 0,
+    output: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+    totalTokens: 0,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+  },
+};
