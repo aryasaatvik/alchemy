@@ -95,11 +95,15 @@ export {
 } from "./McpServer.ts";
 export { Bash, CodingTools, Edit, Glob, Grep, Read, Write } from "./CodingTools.ts";
 export {
+  endRun,
   isTool,
   isToolTag,
   Tool,
   ToolCall,
+  toolDetails,
   ToolGroup,
+  type ToolCallOutcome,
+  type ToolOutputLimits,
   type AnyTool,
   type AnyToolTag,
   type ToolTagClass,

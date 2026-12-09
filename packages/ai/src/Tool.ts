@@ -13,6 +13,16 @@ import type { Sandbox, Sandboxes } from "./Sandbox.ts";
 
 const ToolTypeId = "~alchemy/AI/Tool" as const;
 
+/**
+ * What a handler asks of its harness beyond its value, set with
+ * {@link endRun} and {@link toolDetails}. A harness that has no room for a
+ * request ignores it.
+ */
+export interface ToolCallOutcome {
+  terminate?: boolean;
+  details?: unknown;
+}
+
 /** The call a tool handler is answering. */
 export class ToolCall extends Context.Service<
   ToolCall,
@@ -20,8 +30,39 @@ export class ToolCall extends Context.Service<
     /** The conversation the call belongs to, as its harness identifies it. */
     readonly conversationId: string;
     readonly callId: string;
+    /** The task running the call, on a harness that runs calls as tasks (Pi). */
+    readonly taskId?: string;
+    /** Where the harness reads what the handler asked of it. */
+    readonly outcome?: ToolCallOutcome;
   }
 >()("AI.ToolCall") {}
+
+/**
+ * End the conversation's run once this call's result is recorded: the
+ * model is not asked to answer it.
+ */
+export const endRun: Effect.Effect<void, never, ToolCall> = Effect.gen(function* () {
+  const call = yield* ToolCall;
+  if (call.outcome) call.outcome.terminate = true;
+});
+
+/**
+ * Record `details` with this call's result, for the host (a UI, logs)
+ * rather than the model. They must be JSON.
+ */
+export const toolDetails = (details: unknown): Effect.Effect<void, never, ToolCall> =>
+  Effect.gen(function* () {
+    const call = yield* ToolCall;
+    if (call.outcome) call.outcome.details = details;
+  });
+
+/** How much of a tool's output the model reads. */
+export interface ToolOutputLimits {
+  readonly maxBytes?: number;
+  readonly maxLines?: number;
+  /** Which end of an output over the limits is kept. */
+  readonly retain?: "head" | "tail";
+}
 
 /** What a tool says it takes and returns. */
 export interface ToolSpec {
@@ -48,6 +89,11 @@ export interface ToolSpec {
    * @default "unsafe"
    */
   readonly replay?: "safe" | "unsafe";
+  /**
+   * How much of the tool's output the model reads. A harness that does not
+   * cut output ignores it.
+   */
+  readonly outputLimits?: ToolOutputLimits;
   /**
    * Effect RPC middleware every call of the tool runs through, in list
    * order: the first entry runs first, and what it provides (a
