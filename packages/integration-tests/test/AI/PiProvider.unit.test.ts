@@ -1,7 +1,7 @@
 import { ThinkingLevel } from "@alchemy.run/ai/Model";
 import { makeProvider } from "@alchemy.run/pi/internal/provider";
 import { describe, expect, test } from "@alchemy.run/test";
-import { LanguageModel, type Prompt, type Response } from "effect/ai";
+import { AiError, LanguageModel, type Prompt, type Response } from "effect/ai";
 import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";
 
@@ -28,7 +28,9 @@ interface Seen {
 
 /** The message Pi records when a model streams `parts` for `messages`. */
 const answer = (
-  parts: ReadonlyArray<Response.StreamPartEncoded>,
+  parts:
+    | ReadonlyArray<Response.StreamPartEncoded>
+    | Stream.Stream<Response.StreamPartEncoded, AiError.AiError>,
   messages: ReadonlyArray<Message> = [{ role: "user", content: "Hi", timestamp: 0 }],
   options: SimpleStreamOptions = {},
   seen: Seen = {},
@@ -41,7 +43,7 @@ const answer = (
           Effect.gen(function* () {
             seen.prompt = request.prompt;
             seen.level = yield* ThinkingLevel;
-            return Stream.fromIterable(parts);
+            return Stream.isStream(parts) ? parts : Stream.fromIterable(parts);
           }),
         ),
     });
@@ -208,6 +210,50 @@ describe("how a Pi answer thinks with an Effect model", { tags }, () => {
       const unset: Seen = {};
       yield* answer([{ type: "finish", reason: "stop", usage }], undefined, {}, unset);
       expect(unset.level).toBeUndefined();
+    }),
+  );
+});
+
+describe("how a Pi answer fails with an Effect model", { tags }, () => {
+  test.effect("a provider error keeps its kind, status, retryability and message", () =>
+    Effect.gen(function* () {
+      const message = yield* answer(
+        Stream.fail(
+          AiError.make({
+            module: "OpenRouter",
+            method: "streamText",
+            reason: new AiError.InternalProviderError({
+              description: "upstream unavailable",
+              http: { response: { status: 503, headers: {} }, body: '{"error":"busy"}' },
+            }),
+          }),
+        ),
+      );
+      expect(message.stopReason).toBe("error");
+      expect(message.errorMessage).toMatch(
+        /^InternalProviderError \(HTTP 503\): .*upstream unavailable/,
+      );
+      expect(message.diagnostics?.[0]?.details).toEqual({
+        reason: "InternalProviderError",
+        retryable: true,
+        status: 503,
+        body: '{"error":"busy"}',
+      });
+    }),
+  );
+
+  test.effect("a finish with an error reason ends the answer in error", () =>
+    Effect.gen(function* () {
+      const message = yield* answer([
+        { type: "text-start", id: "t" },
+        { type: "text-delta", id: "t", delta: "Partial" },
+        { type: "text-end", id: "t" },
+        { type: "finish", reason: "error", usage },
+      ]);
+      expect(message.stopReason).toBe("error");
+      expect(message.rawStopReason).toBe("error");
+      expect(message.errorMessage).toBeDefined();
+      expect(message.content).toMatchObject([{ type: "text", text: "Partial" }]);
     }),
   );
 });

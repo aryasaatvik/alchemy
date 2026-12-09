@@ -23,13 +23,23 @@ import type {
   Usage,
 } from "@earendil-works/pi-ai";
 import { createProvider } from "@earendil-works/pi-ai/models";
+import { createAssistantMessageDiagnostic } from "@earendil-works/pi-ai/utils/diagnostics";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai/utils/event-stream";
 import {
   applyOpenRouterReportedCost,
   type OpenRouterUsageAccounting,
 } from "@earendil-works/pi-ai/utils/openrouter-cost";
 import type { RuntimeContext } from "alchemy/RuntimeContext";
-import { LanguageModel, Tool as AiTool, type Prompt, type Response, type Toolkit } from "effect/ai";
+import {
+  AiError,
+  LanguageModel,
+  Tool as AiTool,
+  type Prompt,
+  type Response,
+  type Toolkit,
+} from "effect/ai";
+import * as Cause from "effect/Cause";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Stream from "effect/Stream";
@@ -97,8 +107,42 @@ const openRouterUsageOf = (
 
 const stopOf = (
   reason: Response.FinishReason,
-): Extract<StopReason, "stop" | "length" | "toolUse"> =>
-  reason === "tool-calls" ? "toolUse" : reason === "length" ? "length" : "stop";
+): Extract<StopReason, "stop" | "length" | "toolUse" | "error"> =>
+  reason === "tool-calls"
+    ? "toolUse"
+    : reason === "length"
+      ? "length"
+      : reason === "error"
+        ? "error"
+        : "stop";
+
+/**
+ * What a failed round leaves on Pi's message. Pi decides whether to retry
+ * from `errorMessage`, so it leads with the error's kind and HTTP status,
+ * then the provider's own message; the diagnostic keeps them as fields.
+ */
+const failureOf = (
+  cause: Cause.Cause<unknown>,
+): Pick<AssistantMessage, "errorMessage" | "diagnostics"> => {
+  const error = Cause.squash(cause);
+  if (!AiError.isAiError(error)) return { errorMessage: messageOf(error) };
+  const reason = error.reason;
+  const http = "http" in reason ? reason.http : undefined;
+  const status = http?.response?.status;
+  const retryAfter = error.retryAfter;
+  return {
+    errorMessage: `${reason._tag}${status === undefined ? "" : ` (HTTP ${status})`}: ${reason.message}`,
+    diagnostics: [
+      createAssistantMessageDiagnostic("effect-ai-error", error, {
+        reason: reason._tag,
+        retryable: error.isRetryable,
+        ...(status === undefined ? {} : { status }),
+        ...(retryAfter === undefined ? {} : { retryAfterMs: Duration.toMillis(retryAfter) }),
+        ...(http?.body === undefined ? {} : { body: http.body }),
+      }),
+    ],
+  };
+};
 
 /** Pi's system messages replayed: the prompt text and the tools in effect. */
 const systemOf = (messages: ReadonlyArray<Message>) => {
@@ -385,8 +429,10 @@ const streamWith =
             const reported = openRouterUsageOf(part.metadata);
             if (reported !== undefined) applyOpenRouterReportedCost(partial.usage, reported);
             partial.stopReason = stopOf(part.reason);
-            // Pi has no stop reason for a model that would not answer: kept as the model said it.
-            if (part.reason === "content-filter") partial.rawStopReason = part.reason;
+            // Pi has no stop reason for these: kept as the model said it.
+            if (part.reason === "content-filter" || part.reason === "error") {
+              partial.rawStopReason = part.reason;
+            }
             return;
           }
           case "error": {
@@ -415,7 +461,10 @@ const streamWith =
 
     push({ type: "start", partial });
     void run(request, options?.signal).then((exit) => {
-      if (Exit.isSuccess(exit)) {
+      if (Exit.isSuccess(exit) && partial.stopReason === "error") {
+        partial.errorMessage ??= "The model finished with an error";
+        push({ type: "error", reason: "error", error: partial });
+      } else if (Exit.isSuccess(exit)) {
         if (partial.stopReason === "pending") {
           partial.stopReason = partial.content.some((part) => part.type === "toolCall")
             ? "toolUse"
@@ -431,7 +480,7 @@ const streamWith =
         const error: AssistantMessage = {
           ...partial,
           stopReason: aborted ? "aborted" : "error",
-          errorMessage: messageOf(exit.cause),
+          ...failureOf(exit.cause),
         };
         push({ type: "error", reason: aborted ? "aborted" : "error", error });
       }
