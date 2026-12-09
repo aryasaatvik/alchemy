@@ -967,7 +967,7 @@ describe("integration consumer surface", () => {
   });
 
   test("installs the workspace's exact Effect version beside the artifact", async () => {
-    expect(await workspaceEffectVersion(repositoryRoot)).toBe("4.1.4");
+    expect(await workspaceEffectVersion(repositoryRoot)).toBe("4.2.0");
   });
 });
 
