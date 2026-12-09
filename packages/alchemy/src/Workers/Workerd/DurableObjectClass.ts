@@ -209,7 +209,7 @@ export const makeDurableObjectClass = <
         make(
           Effect.map(propsOrImpl as Effect.Effect<unknown, never, any>, (shape) =>
             Effect.isEffect(shape) ? shape : Effect.succeed(shape),
-          ),
+          ) as Effect.Effect<Effect.Effect<any>, never, any>,
         ).pipe(
           // everything is lazy, so this should build a proper mock
           Effect.provideService(engine.state, engine.planState()),

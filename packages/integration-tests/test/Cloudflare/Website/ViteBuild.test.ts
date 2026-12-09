@@ -142,6 +142,7 @@ const buildEffectEntry = Effect.fn(function* (
     {},
     { compatibilityDate: "2026-11-01", compatibilityFlags: ["nodejs_compat"] },
     "ViteEffectEntrySelection",
+    undefined,
     {
       mainPath,
       exports: [],
@@ -401,6 +402,7 @@ describe("Website.Vite build output", () => {
         {},
         { compatibilityDate: compatibility.date, compatibilityFlags: compatibility.flags },
         source.fqn,
+        undefined,
         entry,
       );
       const bundle = yield* output.serverBundle;
@@ -490,6 +492,7 @@ describe("Website.Vite build output", () => {
           compatibilityFlags: compatibility.flags,
         },
         "Fallback",
+        undefined,
         {
           mainPath,
           stack: { name: "Fallback", stage: "test" },

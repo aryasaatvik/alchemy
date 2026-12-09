@@ -46,6 +46,7 @@ layer(NodeServices.layer)("runViteBuildChild", (it) => {
               compatibilityDate: "2026-01-01",
               compatibilityFlags: undefined,
               viteEnvironments: undefined,
+              mode: undefined,
             },
             () => Effect.void,
           ).pipe(Effect.flip);

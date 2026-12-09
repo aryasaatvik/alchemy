@@ -3,6 +3,7 @@ import {
   DurableStep,
   DurableStepAttempt,
   type DurableCallbackOptions,
+  type DurableOperations,
 } from "@alchemy.run/aws/Lambda/Durable";
 import type {
   DurableFunctionInitServices,
@@ -328,7 +329,7 @@ for (const mode of ["engine", "runner"] as const) {
           ),
         );
         const unscripted = () => Effect.die("unscripted durable operation");
-        const durable: DurableStep["Service"] = {
+        const operations: DurableOperations = {
           step: (options) =>
             Effect.gen(function* () {
               nativeStepNames.push(options.name);
@@ -383,6 +384,10 @@ for (const mode of ["engine", "runner"] as const) {
               Effect.flatMap((text) => Effect.die(new Error(`alchemy/DeferredFailure:${text}`))),
             );
           },
+        };
+        const durable: DurableStep["Service"] = {
+          ...operations,
+          byName: Effect.succeed(operations),
         };
         const encoded = await Effect.runPromise(
           runner({

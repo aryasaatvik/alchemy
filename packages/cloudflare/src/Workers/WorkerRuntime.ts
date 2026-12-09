@@ -137,7 +137,7 @@ export const fromExecutionContext = (
   env?: object,
 ): WorkerExecutionContextService => ({
   raw: ctx,
-  env: Effect.sync(() => env ?? {}),
+  env: Effect.sync(() => (env ?? {}) as Record<string, unknown>),
   access: Effect.sync(() => resolveAccessContext(ctx, env)),
   props: Effect.sync(() => (ctx.props as Record<string, unknown> | undefined) ?? {}),
   exports: makeEntrypointExports((name, options) =>
