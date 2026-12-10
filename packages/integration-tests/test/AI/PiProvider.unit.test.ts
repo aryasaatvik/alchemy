@@ -231,6 +231,18 @@ describe("how a Pi answer thinks with an Effect model", { tags }, () => {
 });
 
 describe("how a Pi answer fails with an Effect model", { tags }, () => {
+  test.effect("a stream without a finish part fails even after emitting text", () =>
+    Effect.gen(function* () {
+      const message = yield* answer([
+        { type: "text-start", id: "text-1" },
+        { type: "text-delta", id: "text-1", delta: "Incomplete answer" },
+        { type: "text-end", id: "text-1" },
+      ]);
+      expect(message.stopReason).toBe("error");
+      expect(message.errorMessage).toContain("Network connection lost");
+    }),
+  );
+
   test.effect("a provider error keeps its kind, status, retryability and message", () =>
     Effect.gen(function* () {
       const message = yield* answer(
