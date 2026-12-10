@@ -73,29 +73,31 @@ const answer = (
   });
 
 describe("what a Pi answer records from an Effect model", { tags }, () => {
-  test.effect("replays an updated tool whose original definition was removed in the same edit", () =>
-    Effect.gen(function* () {
-      const original = { name: "book", description: "Original booking tool", parameters: {} };
-      const updated = { ...original, description: "Updated booking tool" };
-      const seen: Seen = {};
-      yield* answer(
-        [{ type: "finish", reason: "stop", usage }],
-        [
-          { role: "system", content: "", toolsAdded: [original], timestamp: 0 },
-          {
-            role: "system",
-            content: "",
-            toolsRemoved: [original],
-            toolsAdded: [updated],
-            timestamp: 1,
-          },
-          { role: "user", content: "Book a time", timestamp: 2 },
-        ],
-        {},
-        seen,
-      );
-      expect(seen.toolDescriptions).toEqual(["Updated booking tool"]);
-    }),
+  test.effect(
+    "replays an updated tool whose original definition was removed in the same edit",
+    () =>
+      Effect.gen(function* () {
+        const original = { name: "book", description: "Original booking tool", parameters: {} };
+        const updated = { ...original, description: "Updated booking tool" };
+        const seen: Seen = {};
+        yield* answer(
+          [{ type: "finish", reason: "stop", usage }],
+          [
+            { role: "system", content: "", toolsAdded: [original], timestamp: 0 },
+            {
+              role: "system",
+              content: "",
+              toolsRemoved: [original],
+              toolsAdded: [updated],
+              timestamp: 1,
+            },
+            { role: "user", content: "Book a time", timestamp: 2 },
+          ],
+          {},
+          seen,
+        );
+        expect(seen.toolDescriptions).toEqual(["Updated booking tool"]);
+      }),
   );
 
   test.effect("the response id and model come from the response metadata", () =>

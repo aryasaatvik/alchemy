@@ -45,7 +45,6 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
-
 import { ModelRequest } from "../ModelRequest.ts";
 import { messageOf } from "./promise.ts";
 
@@ -235,7 +234,8 @@ const reasoningOf = (api: string, part: ThinkingContent): Array<Prompt.Reasoning
       }));
     }
   }
-  const info =
+  // Anthropic's block info as Effect AI's provider options carry it.
+  const info: Readonly<Record<string, string>> | undefined =
     api === "anthropic-messages" && signature
       ? part.redacted
         ? { type: "redacted_thinking", redactedData: signature }
