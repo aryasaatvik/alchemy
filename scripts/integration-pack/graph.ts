@@ -21,6 +21,8 @@ export const integrationEntrypoints = [
   "@alchemy.run/docker",
   "@alchemy.run/acme",
   "@alchemy.run/sql",
+  "@alchemy.run/ai",
+  "@alchemy.run/pi",
   "@distilled.cloud/turbopuffer",
 ] as const;
 

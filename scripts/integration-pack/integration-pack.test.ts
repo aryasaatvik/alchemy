@@ -154,7 +154,7 @@ describe("integration package graph", () => {
   test("returns the complete current closure in dependency order", async () => {
     const closure = await integrationClosure(repositoryRoot);
     const names = closure.map((workspace) => workspace.name);
-    expect(names).toHaveLength(26);
+    expect(names).toHaveLength(50);
     const aws = closure.find(({ name }) => name === "@alchemy.run/aws")!.manifest;
     expect(aws.dependencies?.["@alchemy.run/cloudflare"]).toBeUndefined();
     expect(aws.peerDependencies?.["@alchemy.run/cloudflare"]).toBeDefined();
@@ -168,6 +168,8 @@ describe("integration package graph", () => {
       "@alchemy.run/git",
       "@alchemy.run/drizzle",
       "@alchemy.run/sql",
+      "@alchemy.run/ai",
+      "@alchemy.run/pi",
       "@distilled.cloud/s3",
       "@distilled.cloud/turbopuffer",
     ])
@@ -224,6 +226,8 @@ describe("integration build provenance", () => {
         "docker",
         "acme",
         "sql",
+        "ai",
+        "pi",
       ]) {
         const provider = join(directory, "packages", name);
         await mkdir(provider, { recursive: true });
