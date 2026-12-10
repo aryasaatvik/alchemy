@@ -526,9 +526,10 @@ const streamWith =
         push({ type: "error", reason: "error", error: partial });
       } else if (Exit.isSuccess(exit)) {
         if (partial.stopReason === "pending") {
-          partial.stopReason = partial.content.some((part) => part.type === "toolCall")
-            ? "toolUse"
-            : "stop";
+          partial.stopReason = "error";
+          partial.errorMessage = "Network connection lost: the stream ended without a finish part.";
+          push({ type: "error", reason: "error", error: partial });
+          return;
         }
         push({
           type: "done",
