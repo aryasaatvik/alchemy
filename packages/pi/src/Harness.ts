@@ -10,7 +10,7 @@ import {
 import type { Stored } from "@alchemy.run/ai/Middleware";
 import type { AnyModel, ModelService } from "@alchemy.run/ai/Model";
 import { grantedEnv, Sandboxes } from "@alchemy.run/ai/Sandbox";
-import type { ToolSpec, ToolTagService } from "@alchemy.run/ai/Tool";
+import type { InlineTool, ToolSpec, ToolTagService } from "@alchemy.run/ai/Tool";
 import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
 import {
@@ -60,6 +60,7 @@ import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
+
 import { CODEMODE_TOOL, makeExtension as makeCodeMode, type Programmed } from "./CodeMode.ts";
 import { ConversationNotFound, NotOnHarness, PiError } from "./Errors.ts";
 import type { AnyExtension, ExtensionImpl, ExtensionRequirements } from "./Extension.ts";
@@ -356,6 +357,15 @@ export interface Harness {
   /** The tokens of context the model named `model` takes. `undefined` for one the harness does not list. */
   readonly contextWindow: (model: string) => number | undefined;
   readonly inspect: Effect.Effect<HarnessInspection, PiError, RuntimeContext>;
+  /**
+   * Replace the tools discovered for an instance after its harness opened.
+   * The named extension's declared tools, sections and hooks stay installed.
+   * Run during the host's serialized turn preparation, while no turn is live.
+   */
+  readonly replaceExtensionTools: (
+    extension: AnyExtension,
+    tools: ReadonlyArray<InlineTool<string, any, any>>,
+  ) => Effect.Effect<void, PiError | NotOnHarness, RuntimeContext>;
   /** Resolve once no conversation has work in progress. */
   readonly waitForIdle: Effect.Effect<void, PiError, RuntimeContext>;
   /** Pi's harness, for what this view doesn't cover. */
@@ -599,8 +609,19 @@ export const Harness = <
 
     /** The tools selecting these extensions enables: their own, and the one that drives them. */
     const broughtBy = (selected: ReadonlyArray<AnyExtension>): ReadonlyArray<ToolRef> =>
-      selected.flatMap((extension) => flattenTools(extension.spec.tools ?? []));
+      selected.flatMap((extension) => [
+        ...flattenTools(extension.spec.tools ?? []),
+        ...(dynamicTools.get(extension.extensionName) ?? []),
+      ]);
+    const dynamicTools = new Map<string, ReadonlyArray<ToolRef>>();
     const modelName = (model: AnyModel) => model.modelName;
+
+    let installExtensionTools:
+      | ((
+          extension: AnyExtension,
+          tools: ReadonlyArray<InlineTool<string, any, any>>,
+        ) => Effect.Effect<void, PiError | NotOnHarness>)
+      | undefined;
 
     const open = Effect.gen(function* () {
       if (opened === undefined) {
@@ -784,6 +805,40 @@ export const Harness = <
         const registry = createRegistry();
         registry.install(baseExtension);
         for (const extension of piExtensions) registry.install(extension);
+        installExtensionTools = (extension, additions) =>
+          Effect.gen(function* () {
+            const declared = piExtensions.find(({ name }) => name === extension.extensionName);
+            if (declared === undefined)
+              return yield* new NotOnHarness({
+                kind: "extension",
+                missing: extension.extensionName,
+              });
+            const old = new Set(dynamicTools.get(declared.name)?.map(({ toolName }) => toolName));
+            const names = new Set<string>();
+            for (const tool of additions) {
+              if (
+                names.has(tool.toolName) ||
+                (toolByName.has(tool.toolName) && !old.has(tool.toolName))
+              ) {
+                return yield* new PiError({
+                  message: `Tool "${tool.toolName}" is already installed`,
+                });
+              }
+              names.add(tool.toolName);
+            }
+            const registrations = additions.map((tool) => compile({ tool, handler: tool.handler }));
+            yield* Effect.try({
+              try: () =>
+                registry.install({
+                  ...declared,
+                  tools: [...(declared.tools ?? []), ...registrations],
+                }),
+              catch: (cause) => new PiError({ message: messageOf(cause), cause }),
+            });
+            for (const name of old) toolByName.delete(name);
+            for (const tool of additions) toolByName.set(tool.toolName, tool);
+            dynamicTools.set(declared.name, additions);
+          });
         /** Code mode over the tools programs reach, once each server has listed its own. */
         const buildCodemode = (mcp: ReadonlyArray<PiExtension>) =>
           codemode === undefined
@@ -1298,6 +1353,17 @@ export const Harness = <
 
     return {
       raw: open,
+      replaceExtensionTools: (extension, tools) =>
+        Effect.flatMap(open, (harness) =>
+          Effect.gen(function* () {
+            const { submissions, tasks } = yield* fromPi((context) => harness.inspect(context));
+            if (submissions.length > 0 || tasks.length > 0)
+              return yield* new PiError({
+                message: "Cannot replace tools while Pi has work pending",
+              });
+            yield* installExtensionTools!(extension, tools);
+          }),
+        ),
       conversationByName,
       submit: (name, draft) =>
         Effect.flatMap(conversationByName(name), (conversation) => conversation.submit(draft)),
