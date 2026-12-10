@@ -12,6 +12,7 @@ import type {
   AssistantMessageEvent,
   Message,
   Model,
+  Models,
   Provider,
   SimpleStreamOptions,
   StopReason,
@@ -532,3 +533,39 @@ export const makeProvider = (
     api: { stream, streamSimple: stream },
   }) as Provider;
 };
+
+/**
+ * The model id Pi keeps for the model `name` at `contextWindow` tokens of
+ * context: `name` itself at the model's own window. It is how a
+ * conversation's window survives in its model reference, which Pi stores
+ * with the conversation.
+ */
+export const windowedModelId = (name: string, contextWindow: number | undefined): string =>
+  contextWindow === undefined ? name : `${name}#${contextWindow}`;
+
+/** The context window a model id of the provider `name` sets, or `undefined` for its own. */
+export const windowOfModelId = (name: string, modelId: string): number | undefined => {
+  if (!modelId.startsWith(`${name}#`)) return undefined;
+  const digits = modelId.slice(name.length + 1);
+  return /^[1-9]\d*$/.test(digits) ? Number(digits) : undefined;
+};
+
+/**
+ * `models`, where `getModel(name, windowedModelId(name, n))` is the model
+ * `name` with a context window of `n` tokens. Pi reads the window it
+ * compacts against from the model it gets for a conversation's model
+ * reference, so the window is the conversation's. The model keeps its id, so
+ * answers and usage are recorded under the model's name.
+ */
+export const withContextWindows = <M extends Models>(models: M): M =>
+  new Proxy(models, {
+    get: (target, key, receiver) =>
+      key === "getModel"
+        ? (provider: string, id: string) => {
+            const contextWindow = windowOfModelId(provider, id);
+            if (contextWindow === undefined) return target.getModel(provider, id);
+            const model = target.getModel(provider, provider);
+            return model === undefined ? undefined : { ...model, contextWindow };
+          }
+        : Reflect.get(target, key, receiver),
+  });
