@@ -183,6 +183,8 @@ export type PlatformServices =
   | Stack
   | StackServices
   | Stage
+  // The instance's runtime context, which bindings read their values through.
+  | RuntimeContext
   // Every platform provides its instance as the generic `Self` (see `make`),
   // which host-agnostic bindings (e.g. Cloudflare `*Http`) name tokens after.
   | Self;
