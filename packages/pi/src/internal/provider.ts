@@ -42,7 +42,9 @@ import * as Cause from "effect/Cause";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+
 import { messageOf } from "./promise.ts";
 
 export const API = "alchemy-effect-ai";
@@ -209,9 +211,60 @@ const mergeMetadata = (
 const signatureOf = (kept: Record<string, unknown>) =>
   Object.keys(kept).length === 0 ? undefined : JSON.stringify(kept);
 
+const OpenAiReasoningItem = Schema.fromJsonString(
+  Schema.Struct({
+    type: Schema.Literal("reasoning"),
+    id: Schema.String,
+    encrypted_content: Schema.optional(Schema.NullOr(Schema.String)),
+    summary: Schema.Array(
+      Schema.Struct({ type: Schema.Literal("summary_text"), text: Schema.String }),
+    ),
+  }),
+);
+
+const reasoningOf = (api: string, part: ThinkingContent): Array<Prompt.ReasoningPartEncoded> => {
+  const signature = part.thinkingSignature;
+  if (api === "openai-responses" && signature !== undefined) {
+    const item = Schema.decodeUnknownOption(OpenAiReasoningItem)(signature);
+    if (item._tag === "Some") {
+      const { id, encrypted_content: encryptedContent, summary } = item.value;
+      const texts = summary.length > 0 ? summary.map((entry) => entry.text) : [""];
+      return texts.map((text) => ({
+        type: "reasoning",
+        text,
+        options: { openai: { itemId: id, encryptedContent: encryptedContent ?? null } },
+      }));
+    }
+  }
+  const info =
+    api === "anthropic-messages" && signature
+      ? part.redacted
+        ? { type: "redacted_thinking", redactedData: signature }
+        : { type: "thinking", signature }
+      : undefined;
+  return [
+    {
+      type: "reasoning",
+      text: part.thinking,
+      ...(api === API
+        ? optionsOf(signature)
+        : info === undefined
+          ? {}
+          : { options: { anthropic: { info } } }),
+    },
+  ];
+};
+
+/** Pi-ai persisted OpenAI's call id and output item id joined by a pipe. */
+const openAiCallIds = (id: string) => {
+  const [callId, itemId] = id.split("|");
+  return callId?.startsWith("call_") && itemId?.startsWith("fc_") ? { callId, itemId } : undefined;
+};
+
 const promptOf = (messages: ReadonlyArray<Message>): Prompt.RawInput => {
   const { prompt } = systemOf(messages);
   const out: Array<Prompt.MessageEncoded> = [];
+  const legacyOpenAiCalls = new Map<string, string>();
   if (prompt.length > 0) out.push({ role: "system", content: prompt });
   for (const message of messages) {
     switch (message.role) {
@@ -231,28 +284,31 @@ const promptOf = (messages: ReadonlyArray<Message>): Prompt.RawInput => {
         });
         break;
       case "assistant": {
-        // Signatures are only this adapter's JSON on answers it streamed.
-        const ours = message.api === API;
-        out.push({
-          role: "assistant",
-          content: message.content.map((part) =>
-            part.type === "text"
-              ? { type: "text" as const, text: part.text }
-              : part.type === "thinking"
-                ? {
-                    type: "reasoning" as const,
-                    text: part.thinking,
-                    ...(ours ? optionsOf(part.thinkingSignature) : {}),
-                  }
-                : {
-                    type: "tool-call" as const,
-                    id: part.id,
-                    name: part.name,
-                    params: part.arguments,
-                    ...(ours ? optionsOf(part.thoughtSignature) : {}),
-                  },
-          ),
-        });
+        const content: Array<
+          Prompt.TextPartEncoded | Prompt.ReasoningPartEncoded | Prompt.ToolCallPartEncoded
+        > = [];
+        for (const part of message.content) {
+          if (part.type === "text") {
+            content.push({ type: "text", text: part.text });
+          } else if (part.type === "thinking") {
+            content.push(...reasoningOf(message.api, part));
+          } else {
+            const openai = message.api === "openai-responses" ? openAiCallIds(part.id) : undefined;
+            if (openai !== undefined) legacyOpenAiCalls.set(part.id, openai.callId);
+            content.push({
+              type: "tool-call",
+              id: openai?.callId ?? part.id,
+              name: part.name,
+              params: part.arguments,
+              ...(openai !== undefined
+                ? { options: { openai: { itemId: openai.itemId } } }
+                : message.api === API
+                  ? optionsOf(part.thoughtSignature)
+                  : {}),
+            });
+          }
+        }
+        out.push({ role: "assistant", content });
         break;
       }
       case "toolResult":
@@ -261,7 +317,7 @@ const promptOf = (messages: ReadonlyArray<Message>): Prompt.RawInput => {
           content: [
             {
               type: "tool-result",
-              id: message.toolCallId,
+              id: legacyOpenAiCalls.get(message.toolCallId) ?? message.toolCallId,
               name: message.toolName,
               isFailure: message.isError,
               result: message.content

@@ -187,7 +187,7 @@ describe("how a Pi answer thinks with an Effect model", { tags }, () => {
     }),
   );
 
-  test.effect("signatures from another provider's answers are not given back", () =>
+  test.effect("unrecognized signatures are not passed through as provider metadata", () =>
     Effect.gen(function* () {
       const seen: Seen = {};
       yield* answer(
@@ -196,9 +196,9 @@ describe("how a Pi answer thinks with an Effect model", { tags }, () => {
           { role: "user", content: "Hi", timestamp: 0 },
           {
             role: "assistant",
-            api: "anthropic-messages",
-            provider: "anthropic",
-            model: "claude",
+            api: "openai-completions",
+            provider: "other",
+            model: "other",
             content: [{ type: "thinking", thinking: "Hm.", thinkingSignature: "raw" }],
             usage: message0.usage,
             stopReason: "stop",
@@ -210,6 +210,98 @@ describe("how a Pi answer thinks with an Effect model", { tags }, () => {
       );
       const replayed = seen.prompt!.content.find((m) => m.role === "assistant")!;
       expect(replayed.content[0]).not.toHaveProperty("options.anthropic");
+    }),
+  );
+
+  test.effect("replays legacy OpenAI reasoning and the separate call and item IDs", () =>
+    Effect.gen(function* () {
+      const seen: Seen = {};
+      yield* answer(
+        [{ type: "finish", reason: "stop", usage }],
+        [
+          { role: "user", content: "Hi", timestamp: 0 },
+          {
+            ...message0,
+            role: "assistant",
+            stopReason: "toolUse",
+            timestamp: 0,
+            api: "openai-responses",
+            provider: "openai",
+            model: "gpt",
+            content: [
+              {
+                type: "thinking",
+                thinking: "",
+                thinkingSignature: JSON.stringify({
+                  type: "reasoning",
+                  id: "rs_1",
+                  summary: [],
+                  encrypted_content: "encrypted",
+                }),
+              },
+              { type: "toolCall", id: "call_1|fc_1", name: "wait", arguments: {} },
+            ],
+          },
+          {
+            role: "toolResult",
+            toolCallId: "call_1|fc_1",
+            toolName: "wait",
+            content: [{ type: "text", text: "ok" }],
+            isError: false,
+            timestamp: 0,
+          },
+        ],
+        {},
+        seen,
+      );
+      expect(seen.prompt!.content.slice(1)).toMatchObject([
+        {
+          role: "assistant",
+          content: [
+            {
+              type: "reasoning",
+              options: { openai: { itemId: "rs_1", encryptedContent: "encrypted" } },
+            },
+            { type: "tool-call", id: "call_1", options: { openai: { itemId: "fc_1" } } },
+          ],
+        },
+        { role: "tool", content: [{ type: "tool-result", id: "call_1" }] },
+      ]);
+    }),
+  );
+
+  test.effect("replays legacy signed and redacted Anthropic thinking", () =>
+    Effect.gen(function* () {
+      const seen: Seen = {};
+      yield* answer(
+        [{ type: "finish", reason: "stop", usage }],
+        [
+          { role: "user", content: "Hi", timestamp: 0 },
+          {
+            ...message0,
+            role: "assistant",
+            stopReason: "toolUse",
+            timestamp: 0,
+            api: "anthropic-messages",
+            provider: "anthropic",
+            model: "claude",
+            content: [
+              { type: "thinking", thinking: "Hm.", thinkingSignature: "sig-1" },
+              { type: "thinking", thinking: "", thinkingSignature: "redacted", redacted: true },
+            ],
+          },
+        ],
+        {},
+        seen,
+      );
+      const replayed = seen.prompt!.content.find((message) => message.role === "assistant")!;
+      expect(replayed.content).toMatchObject([
+        { type: "reasoning", text: "Hm.", options: signed },
+        {
+          type: "reasoning",
+          options: { anthropic: { info: { type: "redacted_thinking", redactedData: "redacted" } } },
+        },
+      ]);
     }),
   );
 
