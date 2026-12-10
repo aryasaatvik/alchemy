@@ -917,19 +917,50 @@ export const Harness = <
       }).pipe(Effect.tapError(() => Effect.sync(() => (opened = undefined))));
     });
 
+    /** Schedule the wake, failing when it is not stored. */
+    const schedule = (
+      when:
+        | { readonly after: Duration.Input; readonly at?: never }
+        | { readonly at: number; readonly after?: never },
+    ) =>
+      Effect.flatMap(Clock.currentTimeMillis, (now) =>
+        wake!.schedule("wake", { ...when, payload: {}, progress: now }),
+      ).pipe(
+        Effect.mapError(
+          (cause) => new PiError({ message: `Arming the wake: ${cause.message}`, cause }),
+        ),
+      );
+
     /** Keep the instance's alarm armed for Pi's pending work. */
-    const arm = (harness: PiHarness) =>
+    const arm = (harness: PiHarness): Effect.Effect<void, PiError, RuntimeContext> =>
+      Effect.suspend(() => {
+        if (wake === undefined) return Effect.void;
+        const next: Wake = harness.wake();
+        if (next.active) return schedule({ after: 0 });
+        if (next.at !== undefined) return schedule({ at: next.at });
+        return Effect.void;
+      });
+
+    // Writes to Pi in flight on this instance. While any is, a wake keeps a
+    // successor even when Pi has nothing yet: the write may be about to give it work.
+    let admitting = 0;
+
+    /**
+     * Run a write that may give Pi work. The wake is armed before it, so an
+     * instance lost once Pi has stored the work still wakes to run it; a wake
+     * that runs first finds nothing and keeps a successor. After it, the wake
+     * is armed for what Pi has.
+     */
+    const admit = <A, E, R>(harness: PiHarness, write: Effect.Effect<A, E, R>) =>
       wake === undefined
-        ? Effect.void
-        : Effect.gen(function* () {
-            const next: Wake = harness.wake();
-            const now = yield* Clock.currentTimeMillis;
-            if (next.active) {
-              yield* wake!.schedule("wake", { after: 0, payload: {}, progress: now });
-            } else if (next.at !== undefined) {
-              yield* wake!.schedule("wake", { at: next.at, payload: {}, progress: now });
-            }
-          }).pipe(Effect.ignore);
+        ? Effect.tap(write, () => arm(harness))
+        : Effect.suspend(() => {
+            admitting++;
+            return Effect.andThen(schedule({ after: 0 }), write);
+          }).pipe(
+            Effect.ensuring(Effect.sync(() => void admitting--)),
+            Effect.tap(() => arm(harness)),
+          );
 
     const callbacks = storage.callbacks;
     if (storage.evictable && callbacks !== undefined) {
@@ -947,8 +978,11 @@ export const Harness = <
                 yield* untilSettled(harness).pipe(
                   Effect.timeoutOption(options.alarmSlice ?? DEFAULT_ALARM_SLICE),
                 );
-                yield* arm(harness);
-                // A failed wake is a defect, which the callbacks redeliver.
+                yield* admitting > 0 && !harness.wake().active
+                  ? schedule({ after: options.alarmSlice ?? DEFAULT_ALARM_SLICE })
+                  : arm(harness);
+                // A failed wake, its successor's arming included, is a defect,
+                // which the callbacks redeliver: the wake stays stored.
               }, Effect.orDie),
             ).pipe(Effect.provide(callbacks));
           }),
@@ -956,9 +990,9 @@ export const Harness = <
       }
     }
 
-    /** Run a Pi call on the open harness, then keep the alarm armed. */
+    /** Run a Pi write on the open harness, with the alarm armed around it. */
     const withHarness = <A>(call: (harness: PiHarness) => Effect.Effect<A, PiError>) =>
-      Effect.flatMap(open, (harness) => Effect.tap(call(harness), () => arm(harness)));
+      Effect.flatMap(open, (harness) => admit(harness, call(harness)));
 
     const changeOf = (
       agent: AgentOptions,
@@ -1092,7 +1126,10 @@ export const Harness = <
 
     const submissionOf = (harness: PiHarness, submission: PiSubmission): Submission => ({
       id: submission.id,
-      wait: withHarness(() => fromPi((context) => submission.wait(context))),
+      wait: Effect.tap(
+        fromPi((context) => submission.wait(context)),
+        () => arm(harness),
+      ),
       status: fromPi((context) => submission.status(context)),
       abort: fromPi((context) => submission.abort(context)),
     });
@@ -1107,11 +1144,17 @@ export const Harness = <
           ),
         ),
       );
+      /** A write to the conversation, with the alarm armed around it. */
       const on = <A, E>(
         call: (conversation: PiConversation, harness: PiHarness) => Effect.Effect<A, E>,
       ) =>
         Effect.flatMap(raw, ({ harness, conversation }) =>
-          Effect.tap(call(conversation, harness), () => arm(harness)),
+          admit(harness, call(conversation, harness)),
+        );
+      /** A read of the conversation, or a wait on it; the alarm is armed after. */
+      const read = <A, E>(call: (conversation: PiConversation) => Effect.Effect<A, E>) =>
+        Effect.flatMap(raw, ({ harness, conversation }) =>
+          Effect.tap(call(conversation), () => arm(harness)),
         );
       const onSandbox = (
         call: (
@@ -1133,7 +1176,7 @@ export const Harness = <
         raw: Effect.map(raw, ({ conversation }) => conversation),
         suspendSandbox: onSandbox((sandbox, key) => sandbox.suspend(key)),
         removeSandbox: onSandbox((sandbox, key) => sandbox.remove(key)),
-        agent: on((conversation) => fromPi((context) => conversation.agent(context))),
+        agent: read((conversation) => fromPi((context) => conversation.agent(context))),
         configure: (requested) =>
           on((conversation) =>
             Effect.gen(function* () {
@@ -1165,7 +1208,7 @@ export const Harness = <
           ),
         abort: (abortOptions) =>
           on((conversation) => fromPi((context) => conversation.abort(context, abortOptions))),
-        waitForIdle: on((conversation) => fromPi((context) => conversation.waitForIdle(context))),
+        waitForIdle: read((conversation) => fromPi((context) => conversation.waitForIdle(context))),
         fork: (entryId, forkOptions = {}) =>
           on((conversation) =>
             Effect.gen(function* () {
@@ -1185,9 +1228,9 @@ export const Harness = <
               return conversationOf(fork.id);
             }),
           ),
-        context: on((conversation) => fromPi((context) => conversation.context(context))),
+        context: read((conversation) => fromPi((context) => conversation.context(context))),
         entries: (query = {}) =>
-          on((conversation) =>
+          read((conversation) =>
             fromPi((context) =>
               conversation.entries(
                 {
