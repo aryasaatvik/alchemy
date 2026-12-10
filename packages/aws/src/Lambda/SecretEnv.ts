@@ -11,8 +11,10 @@
 import * as Credentials from "@distilled.cloud/aws/Credentials";
 import * as Endpoint from "@distilled.cloud/aws/Endpoint";
 import * as Region from "@distilled.cloud/aws/Region";
+import * as Retry from "@distilled.cloud/aws/Retry";
 import * as ssm from "@distilled.cloud/aws/ssm";
 import { envString } from "alchemy/RuntimeContext";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Layer from "effect/Layer";
@@ -125,6 +127,12 @@ export const secretEnvStatement = (arn: string) => ({
 });
 
 /**
+ * How long after the process starts the secret environment may keep retrying: Lambda caps a
+ * function's init phase at 10 seconds, and the rest of init still has to run.
+ */
+export const SECRET_ENV_INIT_BUDGET_MS = 9_000;
+
+/**
  * At a function's start: read its secret parameter, if it has one, into
  * `process.env`.
  */
@@ -134,13 +142,19 @@ export const loadSecretEnv = Effect.gen(function* () {
   if (ref === undefined || ref === "") return;
   // An ARN names the parameter's Region, which may not be the function's.
   const marker = ref.indexOf(":parameter/");
-  const { Parameter } = yield* ref.startsWith("arn:") && marker !== -1
-    ? ssm.getParameter({
-        Name: ref.slice(marker + ":parameter".length),
-        WithDecryption: true,
-        region: ref.split(":")[3]!,
-      })
-    : ssm.getParameter({ Name: ref, WithDecryption: true });
+  // Every cold start reads the parameter, and a burst of them shares the account's Parameter
+  // Store throughput: retry throttling and transport failures until Lambda's init phase is
+  // nearly spent, then fail the init loudly rather than let Lambda cut it off.
+  const remaining = Math.max(0, SECRET_ENV_INIT_BUDGET_MS - performance.now());
+  const { Parameter } = yield* Retry.transient(
+    ref.startsWith("arn:") && marker !== -1
+      ? ssm.getParameter({
+          Name: ref.slice(marker + ":parameter".length),
+          WithDecryption: true,
+          region: ref.split(":")[3]!,
+        })
+      : ssm.getParameter({ Name: ref, WithDecryption: true }),
+  ).pipe(Effect.timeout(Duration.millis(remaining)));
   const text = Parameter?.Value;
   const values = JSON.parse(
     text === undefined ? "{}" : Redacted.isRedacted(text) ? Redacted.value(text) : text,
