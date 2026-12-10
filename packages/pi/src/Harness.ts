@@ -53,6 +53,7 @@ import { LanguageModel, McpClient } from "effect/ai";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -130,6 +131,14 @@ export interface HarnessOptions<
    * that threw, a task that faulted, a failed session.
    */
   readonly onReport?: (report: Report) => Effect.Effect<void, never, RuntimeContext>;
+  /**
+   * On an evictable instance (a Durable Object), how long one alarm keeps
+   * working while Pi has work before it re-arms and returns. The object's
+   * other due callbacks run between slices, so a shorter slice lets them
+   * run sooner during a long turn.
+   * @default "10 minutes"
+   */
+  readonly alarmSlice?: Duration.Input;
   /**
    * What the session of each conversation acts as, by conversation id: what
    * a model's middleware is answered with on each round.
@@ -370,8 +379,8 @@ type ListedRequirements<T> =
 /** The extension the harness's own tools are installed in; always selected. */
 const BASE_EXTENSION = "alchemy";
 
-/** How long one alarm keeps working before it hands off to the next. */
-const ALARM_SLICE = "10 minutes";
+/** How long one alarm keeps working before it hands off to the next, unless `alarmSlice` says. */
+const DEFAULT_ALARM_SLICE = "10 minutes";
 
 /**
  * A Pi Durable harness. Yield it where the runtime's dependencies are
@@ -935,7 +944,9 @@ export const Harness = <
                 harness.resume();
                 // Work until Pi has nothing to run now (idle, or asleep until
                 // a time), or for one slice; then arm the next alarm.
-                yield* untilSettled(harness).pipe(Effect.timeoutOption(ALARM_SLICE));
+                yield* untilSettled(harness).pipe(
+                  Effect.timeoutOption(options.alarmSlice ?? DEFAULT_ALARM_SLICE),
+                );
                 yield* arm(harness);
                 // A failed wake is a defect, which the callbacks redeliver.
               }, Effect.orDie),
