@@ -69,11 +69,14 @@ export interface ExtensionImpl {
       call: ToolHookCall,
       result: ToolExecutionResult,
     ) => Effect.Effect<ToolExecutionResult | undefined, never, ExtensionServices>;
-    /** Replace the messages of one model request. */
+    /**
+     * Replace the messages of one model request, or end the run before it
+     * is sent (`Pi.stop(reason)`).
+     */
     readonly beforeRequest?: (request: {
       readonly messages: ReadonlyArray<Message>;
     }) => Effect.Effect<
-      { readonly messages: ReadonlyArray<Message> } | undefined,
+      { readonly messages: ReadonlyArray<Message> } | Stop | undefined,
       never,
       ExtensionServices
     >;
@@ -101,6 +104,19 @@ export interface ExtensionImpl {
 
 /** Block a tool call with this reason, shown to the model. */
 export const block = (reason: string) => ({ block: reason }) as const;
+
+/** What `Pi.stop` returns: end the run instead of sending its request. */
+export interface Stop {
+  readonly stop: string;
+}
+
+/**
+ * End the run from a `beforeRequest` hook, as `Conversation.abort()` ends
+ * one: the request is not sent, and the run's inputs and those queued behind
+ * it settle `unanswered` with reason `aborted`. The reason is logged with the
+ * extension's name; Pi keeps no reason for an abort.
+ */
+export const stop = (reason: string): Stop => ({ stop: reason });
 
 export interface ExtensionClass<
   Self,

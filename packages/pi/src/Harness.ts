@@ -11,6 +11,7 @@ import type { Stored } from "@alchemy.run/ai/Middleware";
 import type { AnyModel, ModelService } from "@alchemy.run/ai/Model";
 import { grantedEnv, Sandboxes } from "@alchemy.run/ai/Sandbox";
 import type { InlineTool, ToolSpec, ToolTagService } from "@alchemy.run/ai/Tool";
+import { BACKGROUND_CONTEXT, type Context as PiContext } from "@earendil-works/chord/context";
 import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
 import {
@@ -691,6 +692,46 @@ export const Harness = <
         const runHook = <A>(effect: Effect.Effect<A, never, any>) =>
           Effect.runPromiseWith(base as Context.Context<any>)(effect);
 
+        /**
+         * End the run a `beforeRequest` hook stopped (`Pi.stop`) as
+         * `Conversation.abort()` does, then wait for the abort to signal this
+         * invocation and throw. Pi rethrows a hook's error once its
+         * invocation is aborted, so the request is never sent. The abort
+         * waits for this run to end, so it is started and not awaited.
+         */
+        const stopRun = async (
+          extensionName: string,
+          reason: string,
+          conversationId: ConversationId,
+          context: PiContext,
+        ): Promise<never> => {
+          const signal = context.abortSignal;
+          if (signal === undefined) {
+            throw new PiError({ message: `${extensionName} stopped a run Pi gave no signal` });
+          }
+          await runHook(
+            Effect.logInfo("A Pi hook stopped the run").pipe(
+              Effect.annotateLogs({ extension: extensionName, reason }),
+            ),
+          );
+          const harness = await opened!;
+          const aborting = harness
+            .conversation(conversationId, BACKGROUND_CONTEXT)
+            .then((conversation) => {
+              if (conversation === undefined) {
+                throw new PiError({ message: `Pi has no conversation ${conversationId} to stop` });
+              }
+              return conversation.abort(BACKGROUND_CONTEXT);
+            });
+          await new Promise<void>((resolve, reject) => {
+            if (signal.aborted) return resolve();
+            signal.addEventListener("abort", () => resolve(), { once: true });
+            // An abort that failed before it signalled the run is reported, and the request goes out.
+            aborting.catch((error: unknown) => (signal.aborted ? resolve() : reject(error)));
+          });
+          throw new PiError({ message: `${extensionName} stopped the run: ${reason}` });
+        };
+
         const baseExtension: PiExtension = {
           name: BASE_EXTENSION,
           tools: tools.map((entry) => ({
@@ -749,8 +790,16 @@ export const Harness = <
               hook(GenerationTask, {
                 ...(toolHooks.beforeRequest
                   ? {
-                      beforeRequest: (request) =>
-                        runHook(toolHooks.beforeRequest!(request)) as never,
+                      beforeRequest: async (request, api, context) => {
+                        const result = await runHook(toolHooks.beforeRequest!(request));
+                        if (result === undefined || !("stop" in result)) return result as never;
+                        return stopRun(
+                          extension.extensionName,
+                          result.stop,
+                          api.conversationId,
+                          context,
+                        );
+                      },
                     }
                   : {}),
                 ...(toolHooks.afterResponse

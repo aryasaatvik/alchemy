@@ -14,11 +14,13 @@ export { HarnessLive } from "./Process.ts";
 export { LocalEnv } from "./Sandbox.ts";
 export {
   block,
+  stop,
   Extension,
   type AnyExtension,
   type ExtensionClass,
   type ExtensionImpl,
   type ExtensionSpec,
+  type Stop,
 } from "./Extension.ts";
 export { MemoryStorage, SqliteFileStorage, Storage, type InstanceStorage } from "./Storage.ts";
 export type { AnyTool, ToolRef } from "./Tool.ts";
