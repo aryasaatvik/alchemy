@@ -535,6 +535,12 @@ export interface ConsumerDependencies {
   /** Exact Effect family version the consumer installs beside the artifact. */
   readonly effect: string;
   readonly packages?: ReadonlyArray<PackedPackage>;
+  /**
+   * Exact versions of host packages the exercised integrations peer on. The
+   * consumer installs them itself, as an application does, so a copy an
+   * optional peer brings in (rivetkit's drizzle-orm) cannot satisfy the peer.
+   */
+  readonly hosts?: Readonly<Record<string, string>>;
 }
 
 /** Host dependencies required by the public integrations exercised below. */
@@ -561,6 +567,7 @@ export const freshConsumerManifest = (
       // The VitePlugin subpath requires the application's Vite host. Its
       // optional peer is not installed automatically by Bun.
       vite,
+      ...dependencies.hosts,
     },
     // `@effect/platform-node` ranges its shared package, so a newer
     // Effect family release would otherwise land beside the pinned

@@ -105,11 +105,15 @@ const workspaceManifests = async (
  * consumer installs this beside the artifact so it resolves the same Effect
  * identity the closure was built and verified against.
  */
-export const workspaceEffectVersion = async (repositoryRoot: string): Promise<string> => {
-  const version = (await readPnpmWorkspace(repositoryRoot)).overrides?.effect;
+export const workspaceEffectVersion = (repositoryRoot: string): Promise<string> =>
+  workspaceOverride(repositoryRoot, "effect");
+
+/** The exact version the workspace pins for `name` through `overrides`. */
+export const workspaceOverride = async (repositoryRoot: string, name: string): Promise<string> => {
+  const version = (await readPnpmWorkspace(repositoryRoot)).overrides?.[name];
   if (version === undefined || !/^\d+\.\d+\.\d+(-[\w.]+)?$/.test(version))
     throw new Error(
-      `pnpm-workspace.yaml must pin overrides.effect to an exact version; found ${version}`,
+      `pnpm-workspace.yaml must pin overrides.${name} to an exact version; found ${version}`,
     );
   return version;
 };

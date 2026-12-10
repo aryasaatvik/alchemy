@@ -3,7 +3,7 @@ import { join, resolve, relative } from "node:path";
 import { withCleanBuildOutputs } from "./build.ts";
 import { loadCachedPackage, saveCachedPackage } from "./cache.ts";
 import { assertBuildInputsUnchanged, snapshotBuildInputs } from "./fingerprint.ts";
-import { integrationClosure, workspaceEffectVersion } from "./graph.ts";
+import { integrationClosure, workspaceEffectVersion, workspaceOverride } from "./graph.ts";
 import { packageSlug, run, versionBase } from "./io.ts";
 import { assertRepositoryRuntimes, packageBuildScript, repositoryPnpmVersion } from "./pack.ts";
 import { stageCollectionPackage } from "./staging.ts";
@@ -191,6 +191,7 @@ export const main = async (): Promise<void> => {
     await verifyFreshConsumer(entrypoint.tarball, {
       effect: await workspaceEffectVersion(repositoryRoot),
       packages: artifacts,
+      hosts: { "drizzle-orm": await workspaceOverride(repositoryRoot, "drizzle-orm") },
     });
   const receipt = {
     commit: (await Bun.$`git rev-parse HEAD`.text()).trim(),

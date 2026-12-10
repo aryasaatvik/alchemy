@@ -52,6 +52,17 @@ describe("fresh integration consumer", () => {
     expect(manifest.overrides?.["@effect/platform-node-shared"]).toBe("4.0.5");
   });
 
+  test("installs host peers itself instead of an optional peer's copy", () => {
+    const manifest = freshConsumerManifest(
+      "/tmp/alchemy.tgz",
+      { peerDependencies: { vite: "^8.0.0" } },
+      { effect: "4.0.5", hosts: { "drizzle-orm": "1.0.0-rc.5" } },
+    );
+    expect(manifest.dependencies?.["drizzle-orm"]).toBe("1.0.0-rc.5");
+    // A host is the application's choice, not forced onto other packages' own dependencies.
+    expect(manifest.overrides?.["drizzle-orm"]).toBeUndefined();
+  });
+
   test("rejects a missing or unresolved Vite peer instead of inventing a host", () => {
     expect(() => freshConsumerManifest("/tmp/alchemy.tgz", {}, { effect: "4.0.5" })).toThrow(
       "must declare its Vite host peer",
