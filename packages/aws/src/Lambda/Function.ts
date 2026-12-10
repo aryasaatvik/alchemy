@@ -107,6 +107,7 @@ import {
   secretEnvParameterName,
   secretEnvStatement,
   splitSecretEnv,
+  transformSecretEnv,
   syncSecretEnv,
 } from "./SecretEnv.ts";
 
@@ -2158,7 +2159,7 @@ export const FunctionProvider = (options?: {
         const { plain, secret } = splitSecretEnv(env);
         const ref = yield* syncSecretEnv(
           secretEnvParameterName(functionName),
-          secret,
+          transformSecretEnv(secret, options?.transformEnvironment),
           `Secret environment of the Lambda function ${functionName}`,
         );
         return ref === undefined ? plain : { ...plain, [SECRET_ENV]: ref };

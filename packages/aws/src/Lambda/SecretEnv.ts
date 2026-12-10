@@ -52,6 +52,23 @@ export const splitSecretEnv = (env: Record<string, unknown>) => {
 };
 
 /**
+ * Apply a provider's environment transform, such as a local container's placement, to the secret
+ * values too. A key the transform sets replaces the secret's value and stays secret; the runtime
+ * loads the secret environment over the plain one, so an untransformed secret would undo the
+ * transform. Keys only the transform adds stay in the plain environment it already reaches.
+ */
+export const transformSecretEnv = (
+  secret: Record<string, string>,
+  transform: ((environment: Record<string, string>) => Record<string, string>) | undefined,
+): Record<string, string> => {
+  if (transform === undefined) return secret;
+  const transformed = transform(secret);
+  return Object.fromEntries(
+    Object.entries(secret).map(([key, value]) => [key, transformed[key] ?? value]),
+  );
+};
+
+/**
  * Converge the function's secret parameter on `secret`: write it only when
  * its value differs, so an unchanged deploy keeps the version (and the
  * function's configuration) as it is. Without secrets, the parameter is
