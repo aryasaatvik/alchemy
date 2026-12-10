@@ -105,6 +105,22 @@ describe("what a Pi answer records from an Effect model", { tags }, () => {
     }),
   );
 
+  test.effect("input leaves out cache writes an uncached count still holds", () =>
+    Effect.gen(function* () {
+      const message = yield* answer([
+        {
+          type: "finish",
+          reason: "stop",
+          usage: {
+            ...usage,
+            inputTokens: { uncached: 80, total: 100, cacheRead: 20, cacheWrite: 10 },
+          },
+        },
+      ]);
+      expect(message.usage.input).toBe(70);
+    }),
+  );
+
   test.effect("OpenRouter's billed cost becomes the total", () =>
     Effect.gen(function* () {
       const billed = (openrouterUsage: Record<string, Prompt.ProviderOptions[string]>) =>

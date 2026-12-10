@@ -77,9 +77,13 @@ const emptyUsage = (): Usage => ({
 const usageOf = (usage: Response.Usage): Usage => {
   const cacheRead = usage.inputTokens.cacheRead ?? 0;
   const cacheWrite = usage.inputTokens.cacheWrite ?? 0;
+  // Providers disagree on `uncached`: OpenRouter's subtracts cache reads but not cache writes.
+  // The total less both cache counts is right for every provider, so it wins when present.
+  const total = usage.inputTokens.total;
   const input =
-    usage.inputTokens.uncached ??
-    Math.max(0, (usage.inputTokens.total ?? 0) - cacheRead - cacheWrite);
+    total !== undefined
+      ? Math.max(0, total - cacheRead - cacheWrite)
+      : (usage.inputTokens.uncached ?? 0);
   const output = usage.outputTokens.total ?? 0;
   return {
     ...emptyUsage(),
