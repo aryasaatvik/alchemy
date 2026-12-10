@@ -47,6 +47,30 @@ import { HandlerContext, withInvocationDeadline } from "./InvocationDeadline.ts"
 /** Module id of AWS's Durable Execution SDK (an optional peer dependency). */
 export const DURABLE_SDK_MODULE = "@aws/durable-execution-sdk-js";
 
+/**
+ * An execution that ends in a failure whose data a reader decodes: Lambda records the run as
+ * FAILED with `errorType` and `data` on its Error, where an ordinary throw would leave no data.
+ */
+export class DurableExecutionFailure extends globalThis.Error {
+  constructor(
+    readonly errorType: string,
+    message: string,
+    readonly data: string,
+  ) {
+    super(message);
+    this.name = errorType;
+  }
+}
+
+/** The SDK's own error class, so the SDK keeps a failure's type and data. */
+const toNativeFailure = (sdk: NativeDurableSdk, failure: DurableExecutionFailure) => {
+  const errorType = failure.errorType;
+  const Native = class extends sdk.DurableOperationError {
+    readonly errorType = errorType;
+  };
+  return new Native(failure.message, undefined, failure.data);
+};
+
 // ---------------------------------------------------------------------------
 // The durable invocation envelope
 // ---------------------------------------------------------------------------
@@ -177,6 +201,8 @@ interface NativeDurableContext {
 
 interface NativeDurableSdk {
   defaultSerdes: NativeDeserializer;
+  /** The SDK serializes only its own errors' data into the execution's failure. */
+  DurableOperationError: new (message: string, cause?: unknown, errorData?: string) => Error;
   withDurableExecution: (
     handler: (event: any, context: NativeDurableContext) => Promise<any>,
   ) => (event: any, context: lambda.Context) => Promise<any>;
@@ -460,7 +486,10 @@ export const makeDurableListener = (options: {
                 if (Exit.isSuccess(exit)) {
                   return exit.value;
                 }
-                throw Cause.squash(exit.cause);
+                const error = Cause.squash(exit.cause);
+                throw error instanceof DurableExecutionFailure
+                  ? toNativeFailure(sdk, error)
+                  : error;
               });
               return wrapped;
             }),

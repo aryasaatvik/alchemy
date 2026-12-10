@@ -28,6 +28,8 @@ const harness = (
   options: {
     readonly history?: ReadonlyArray<EventFixture>;
     readonly result?: string;
+    /** The encoded exit of a run that failed natively. */
+    readonly failure?: string;
     readonly secondArn?: string;
   } = {},
 ) => {
@@ -80,11 +82,23 @@ const harness = (
     } else if (path.endsWith("/stop")) {
       response = Response.json({ StopTimestamp: new Date(0).toISOString() });
     } else if (path.endsWith(durableArn)) {
-      response = Response.json({
-        ...execution,
-        Status: options.result === undefined ? "RUNNING" : "SUCCEEDED",
-        Result: options.result,
-      });
+      response = Response.json(
+        options.failure !== undefined
+          ? {
+              ...execution,
+              Status: "FAILED",
+              Error: {
+                ErrorType: "alchemy/WorkflowFailure",
+                ErrorMessage: "Workflow Probe failed",
+                ErrorData: options.failure,
+              },
+            }
+          : {
+              ...execution,
+              Status: options.result === undefined ? "RUNNING" : "SUCCEEDED",
+              Result: options.result,
+            },
+      );
     } else {
       return Effect.die(new Error(`Unexpected durable request ${request.method} ${path}`));
     }
@@ -155,6 +169,15 @@ for (const mode of ["success", "fail"] as const) {
     expect(requests.some((request) => request.path.endsWith("/durable-executions"))).toBe(false);
   });
 }
+
+it("reads a natively failed run's typed error from its failure data", async () => {
+  const rejected = new Rejected({ reason: "no" });
+  const { run, engine } = harness({
+    failure: await Effect.runPromise(encodeResult(Probe, Exit.fail(rejected))),
+  });
+  const saved = Workflows.makeRun(await engine, Probe, golden.id, durableArn);
+  expect(await run(saved.status)).toEqual({ _tag: "Failed", error: rejected });
+});
 
 it("reproduces the typed beta.85 NotYetWaiting result for completed callback history", async () => {
   const { run, engine, requests } = harness({ history: golden.histories.success });

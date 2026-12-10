@@ -51,6 +51,7 @@ import {
   type DurableOperations,
   type DurableRetryPolicy,
 } from "./Durable.ts";
+import { DurableExecutionFailure } from "./DurableBridge.ts";
 import {
   findDurableExecutionArn,
   DurableExecutionIdentityUnavailable,
@@ -248,6 +249,8 @@ export const ActivityRetry = Context.Reference<ActivityRetryPolicy | undefined>(
 );
 
 const ACTIVITY_FAILURE = "alchemy/ActivityFailure";
+/** The error type of an execution whose workflow failed; its data is the encoded exit. */
+const WORKFLOW_FAILURE = "alchemy/WorkflowFailure";
 const DEFERRED_FAILURE = "alchemy/DeferredFailure";
 const failureText = (error: unknown, name: string): string | undefined => {
   let node = error;
@@ -566,7 +569,19 @@ export const makeWorkflowRunner = <ROut, E, RIn>(
         if (result._tag === "Suspended") {
           return yield* Effect.die(new Error(`Workflow ${workflow._tag} suspended unexpectedly`));
         }
-        return yield* encodeResult(workflow, result.exit);
+        const text = yield* encodeResult(workflow, result.exit);
+        // An interrupted run has no native status of its own to report (only a stop sets
+        // STOPPED), so it returns its exit like a success and readers decode the interrupt.
+        if (Exit.isSuccess(result.exit) || Cause.hasInterruptsOnly(result.exit.cause)) return text;
+        // A failed run fails natively, so Lambda's status, metrics and console say so, and
+        // carries its encoded exit as the failure's data for `readResult` to decode.
+        return yield* Effect.die(
+          new DurableExecutionFailure(
+            WORKFLOW_FAILURE,
+            `Workflow ${workflow._tag} failed: ${Cause.pretty(result.exit.cause).slice(0, 2048)}`,
+            text,
+          ),
+        );
       });
   }) as Effect.Effect<
     DurableFunctionImpl<WorkflowInvocation, string>,
@@ -716,9 +731,11 @@ interface Calls {
   readonly start: (executionName: string, invocation: WorkflowInvocation) => Effect.Effect<string>;
   readonly target: Effect.Effect<string>;
   readonly find: (executionName: string) => Effect.Effect<string | undefined>;
-  readonly get: (
-    executionArn: string,
-  ) => Effect.Effect<{ readonly status: string; readonly result: string | undefined }>;
+  readonly get: (executionArn: string) => Effect.Effect<{
+    readonly status: string;
+    readonly result: string | undefined;
+    readonly error: { readonly type?: string; readonly data?: string } | undefined;
+  }>;
   readonly history: (executionArn: string) => Effect.Effect<ReadonlyArray<Lambda.Event>>;
   readonly historyPage: (
     executionArn: string,
@@ -796,6 +813,17 @@ const makeCalls = (
           Effect.map((execution) => ({
             status: execution.Status,
             result: unwrap(execution.Result),
+            error:
+              execution.Error === undefined
+                ? undefined
+                : {
+                    ...(execution.Error.ErrorType === undefined
+                      ? {}
+                      : { type: unwrap(execution.Error.ErrorType) }),
+                    ...(execution.Error.ErrorData === undefined
+                      ? {}
+                      : { data: unwrap(execution.Error.ErrorData) }),
+                  },
           })),
         ),
       ),
@@ -973,12 +1001,18 @@ const findCallback = (calls: Calls, executionArn: string, deferredName: string) 
 /** Read a run's result from Lambda: undefined while it runs. */
 const readResult = (calls: Calls, workflow: Workflow.AnyWithProps, executionArn: string) =>
   Effect.gen(function* () {
-    const { status, result } = yield* calls.get(executionArn);
+    const { status, result, error } = yield* calls.get(executionArn);
     switch (status) {
       case "RUNNING":
         return undefined;
       case "SUCCEEDED":
         return yield* decodeResult(workflow, JSON.parse(result ?? "null") as string);
+      case "FAILED":
+        if (error?.type === WORKFLOW_FAILURE && error.data !== undefined)
+          return yield* decodeResult(workflow, error.data);
+        return new Workflow.Complete({
+          exit: Exit.die(new Error(`Workflow execution ${executionArn} ended ${status}`)),
+        });
       case "STOPPED":
         return new Workflow.Complete({ exit: Exit.interrupt() });
       default:
