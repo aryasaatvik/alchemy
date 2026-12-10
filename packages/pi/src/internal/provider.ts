@@ -29,6 +29,7 @@ import {
   applyOpenRouterReportedCost,
   type OpenRouterUsageAccounting,
 } from "@earendil-works/pi-ai/utils/openrouter-cost";
+import { getCurrentTools } from "@earendil-works/pi-ai/utils/transcript";
 import type { RuntimeContext } from "alchemy/RuntimeContext";
 import {
   AiError,
@@ -155,7 +156,6 @@ const failureOf = (
 const systemOf = (messages: ReadonlyArray<Message>) => {
   const text: string[] = [];
   const sections = new Map<string, string>();
-  const tools = new Map<string, PiTool>();
   for (const message of messages) {
     if (message.role !== "system") continue;
     const content =
@@ -167,10 +167,8 @@ const systemOf = (messages: ReadonlyArray<Message>) => {
       if (section === null) sections.delete(name);
       else sections.set(name, section);
     }
-    for (const tool of message.toolsAdded ?? []) tools.set(tool.name, tool);
-    for (const tool of message.toolsRemoved ?? []) tools.delete(tool.name);
   }
-  return { prompt: [...text, ...sections.values()].join("\n\n"), tools: [...tools.values()] };
+  return { prompt: [...text, ...sections.values()].join("\n\n"), tools: getCurrentTools(messages) };
 };
 
 /**
