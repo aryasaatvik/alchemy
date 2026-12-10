@@ -45,6 +45,7 @@ import * as Exit from "effect/Exit";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
+import { ModelRequest } from "../ModelRequest.ts";
 import { messageOf } from "./promise.ts";
 
 export const API = "alchemy-effect-ai";
@@ -517,6 +518,11 @@ const streamWith =
       ) as Effect.Effect<void, unknown>;
     const request = (round === undefined ? streamed : round(options?.sessionId)(streamed)).pipe(
       Effect.provideService(ThinkingLevel, options?.reasoning),
+      Effect.provideService(ModelRequest, {
+        messages: context.messages,
+        sessionId: options?.sessionId,
+        signal: options?.signal,
+      }),
     );
 
     push({ type: "start", partial });

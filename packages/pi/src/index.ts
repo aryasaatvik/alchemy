@@ -31,3 +31,4 @@ export type {
   SubmissionId,
   SubmissionRecord,
 } from "@earendil-works/pi-durable";
+export { ModelRequest } from "./ModelRequest.ts";

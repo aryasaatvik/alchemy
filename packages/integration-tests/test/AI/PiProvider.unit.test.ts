@@ -1,4 +1,5 @@
 import { ThinkingLevel } from "@alchemy.run/ai/Model";
+import { ModelRequest } from "@alchemy.run/pi";
 import { makeProvider } from "@alchemy.run/pi/internal/provider";
 import { describe, expect, test } from "@alchemy.run/test";
 import { AiError, LanguageModel, type Prompt, type Response } from "effect/ai";
@@ -24,6 +25,7 @@ const usage = {
 interface Seen {
   prompt?: Prompt.Prompt;
   level?: string | undefined;
+  round?: ModelRequest | undefined;
 }
 
 /** The message Pi records when a model streams `parts` for `messages`. */
@@ -43,6 +45,7 @@ const answer = (
           Effect.gen(function* () {
             seen.prompt = request.prompt;
             seen.level = yield* ThinkingLevel;
+            seen.round = yield* ModelRequest;
             return Stream.isStream(parts) ? parts : Stream.fromIterable(parts);
           }),
         ),
@@ -302,6 +305,34 @@ describe("how a Pi answer thinks with an Effect model", { tags }, () => {
           options: { anthropic: { info: { type: "redacted_thinking", redactedData: "redacted" } } },
         },
       ]);
+    }),
+  );
+
+  test.effect("the model receives the provider's session, signal, and durable tool details", () =>
+    Effect.gen(function* () {
+      const observations: Seen = {};
+      const signal = new AbortController().signal;
+      const messages: Array<Message> = [
+        { role: "user", content: "Hello", timestamp: 0 },
+        {
+          role: "toolResult",
+          toolCallId: "booking-call",
+          toolName: "book",
+          content: [{ type: "text", text: "Booked" }],
+          details: { bookingId: "booking-1" },
+          isError: false,
+          timestamp: 0,
+        },
+      ];
+      yield* answer(
+        [{ type: "finish", reason: "stop", usage }],
+        messages,
+        { sessionId: "preserved-session", signal },
+        observations,
+      );
+      expect(observations.round?.sessionId).toBe("preserved-session");
+      expect(observations.round?.signal).toBe(signal);
+      expect(observations.round?.messages).toEqual(messages);
     }),
   );
 
