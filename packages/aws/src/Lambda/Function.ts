@@ -1228,7 +1228,7 @@ export type FunctionInitServices =
   | Stage;
 
 /** Services the Lambda dispatcher supplies to every invocation. */
-export type FunctionInvocationServices = Scope.Scope | HandlerContext;
+export type FunctionInvocationServices = Scope.Scope | HandlerContext | RuntimeContext;
 
 export type FunctionShape = Main<FunctionServices>;
 
