@@ -14,6 +14,7 @@ import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import type * as Layer from "effect/Layer";
 import * as Predicate from "effect/Predicate";
 import type { Scope } from "effect/Scope";
+import type * as Stream from "effect/Stream";
 import type { Container } from "../Containers/Container.ts";
 import type { RetiringClass } from "./DurableObjectRetirement.ts";
 import { DurableObjectState, fromDurableObjectState } from "./DurableObjectState.ts";
@@ -377,6 +378,30 @@ export interface DurableObjectBindingProps extends DurableObjectProps {
   containers?: ReadonlyArray<Container.Decl.Any> | undefined;
 }
 
+/**
+ * What the host gives every call of an instance's methods: the instance's
+ * runtime context and state, and a scope that closes when the call ends.
+ */
+export type DurableObjectCallServices = RuntimeContext | DurableObjectState | Scope;
+
+type WithCallServices<T> =
+  T extends Stream.Stream<infer A, infer E, infer R>
+    ? Stream.Stream<A, E, R | DurableObjectCallServices>
+    : T extends Effect.Effect<infer A, infer E, infer R>
+      ? Effect.Effect<A, E, R | DurableObjectCallServices>
+      : T;
+
+/**
+ * A declared `Shape` as `make` implements it: each method may also require
+ * {@link DurableObjectCallServices}, which the host provides on every call.
+ * Callers and stubs see the declared `Shape`.
+ */
+export type DurableObjectImplementation<Shape> = {
+  [Key in keyof Shape]: Shape[Key] extends (...args: infer Args) => infer Result
+    ? (...args: Args) => WithCallServices<Result>
+    : WithCallServices<Shape[Key]>;
+};
+
 export interface DurableObjectClass extends Effect.Effect<DurableObject, never, DurableObject> {
   <Self, Shape>(): {
     <Name extends string>(
@@ -393,7 +418,11 @@ export interface DurableObjectClass extends Effect.Effect<DurableObject, never, 
       ): Effect.Effect<DurableObject<Self>, never, Worker | Req>;
       make<Req = never>(
         impl: Effect.Effect<
-          Effect.Effect<Shape, never, RuntimeContext | DurableObjectState | Scope>,
+          Effect.Effect<
+            DurableObjectImplementation<Shape>,
+            never,
+            RuntimeContext | DurableObjectState | Scope
+          >,
           never,
           Req
         >,
