@@ -44,7 +44,6 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Stream from "effect/Stream";
-
 import { ModelRequest } from "../ModelRequest.ts";
 import { messageOf } from "./promise.ts";
 
