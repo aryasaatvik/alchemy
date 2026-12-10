@@ -7,7 +7,6 @@ export {
   Eval,
   EvalQuickJS,
   isCodeMode,
-  programBody,
   type CodeModeGroup,
   type Convention,
   type Evaluation,
