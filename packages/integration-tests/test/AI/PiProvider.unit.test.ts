@@ -37,6 +37,7 @@ const answer = (
   messages: ReadonlyArray<Message> = [{ role: "user", content: "Hi", timestamp: 0 }],
   options: SimpleStreamOptions = {},
   seen: Seen = {},
+  modelOptions: Parameters<typeof makeProvider>[3] = { reasoning: true },
 ) =>
   Effect.gen(function* () {
     const languageModel = yield* LanguageModel.make({
@@ -56,7 +57,7 @@ const answer = (
       "fake",
       languageModel,
       (effect) => Effect.runPromiseExit(effect as Effect.Effect<never, never>),
-      { reasoning: true },
+      modelOptions,
     );
     const [model] = provider.getModels();
     return yield* Effect.promise(async (): Promise<AssistantMessage> => {
@@ -286,6 +287,97 @@ describe("how a Pi answer thinks with an Effect model", { tags }, () => {
       const unset: Seen = {};
       yield* answer([{ type: "finish", reason: "stop", usage }], undefined, {}, unset);
       expect(unset.level).toBeUndefined();
+    }),
+  );
+});
+
+describe("how a tool result's images reach an Effect model", { tags }, () => {
+  const png = "iVBORw0KGgo=";
+  const jpeg = "/9j/4AAQ";
+  /** Two calls answered together: a screenshot with a caption, and a bare photo. */
+  const messages: Array<Message> = [
+    { role: "user", content: "Look", timestamp: 0 },
+    {
+      role: "assistant",
+      api: "alchemy-effect-ai",
+      provider: "fake",
+      model: "fake",
+      content: [
+        { type: "toolCall", id: "shot", name: "screenshot", arguments: {} },
+        { type: "toolCall", id: "photo", name: "photo", arguments: {} },
+      ],
+      usage: {
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 0,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      },
+      stopReason: "toolUse",
+      timestamp: 0,
+    },
+    {
+      role: "toolResult",
+      toolCallId: "shot",
+      toolName: "screenshot",
+      content: [
+        { type: "text", text: "The page" },
+        { type: "image", data: png, mimeType: "image/png" },
+      ],
+      isError: false,
+      timestamp: 0,
+    },
+    {
+      role: "toolResult",
+      toolCallId: "photo",
+      toolName: "photo",
+      content: [{ type: "image", data: jpeg, mimeType: "image/jpeg" }],
+      isError: false,
+      timestamp: 0,
+    },
+  ];
+
+  test.effect("a model that takes images gets them as a user message after the results", () =>
+    Effect.gen(function* () {
+      const seen: Seen = {};
+      yield* answer([{ type: "finish", reason: "stop", usage }], messages, {}, seen, {
+        images: true,
+      });
+      const content = seen.prompt!.content;
+      expect(content.map((message) => message.role)).toEqual([
+        "user",
+        "assistant",
+        "tool",
+        "tool",
+        "user",
+      ]);
+      expect(content[2]!.content).toMatchObject([
+        { type: "tool-result", id: "shot", result: "The page" },
+      ]);
+      expect(content[3]!.content).toMatchObject([
+        { type: "tool-result", id: "photo", result: "(see attached image)" },
+      ]);
+      expect(content[4]!.content).toMatchObject([
+        { type: "text", text: "Attached image(s) from tool result:" },
+        { type: "file", mediaType: "image/png", data: png },
+        { type: "file", mediaType: "image/jpeg", data: jpeg },
+      ]);
+    }),
+  );
+
+  test.effect("a model without images is told an image was there", () =>
+    Effect.gen(function* () {
+      const seen: Seen = {};
+      yield* answer([{ type: "finish", reason: "stop", usage }], messages, {}, seen, {});
+      const content = seen.prompt!.content;
+      expect(content.map((message) => message.role)).toEqual(["user", "assistant", "tool", "tool"]);
+      expect(content[2]!.content).toMatchObject([
+        { type: "tool-result", id: "shot", result: "The page\n[image image/png]" },
+      ]);
+      expect(content[3]!.content).toMatchObject([
+        { type: "tool-result", id: "photo", result: "[image image/jpeg]" },
+      ]);
     }),
   );
 });

@@ -216,11 +216,29 @@ const mergeMetadata = (
 const signatureOf = (kept: Record<string, unknown>) =>
   Object.keys(kept).length === 0 ? undefined : JSON.stringify(kept);
 
-const promptOf = (messages: ReadonlyArray<Message>): Prompt.RawInput => {
+/**
+ * Pi's transcript as an Effect prompt. For a model that takes images, the
+ * images of a run of tool results follow it as one user message: Anthropic
+ * Messages, OpenAI Responses and OpenRouter chat completions all take images
+ * from the user, while a chat-completions tool message to most models takes
+ * only text. A model without images is told an image was there.
+ */
+const promptOf = (messages: ReadonlyArray<Message>, images: boolean): Prompt.RawInput => {
   const { prompt } = systemOf(messages);
   const out: Array<Prompt.MessageEncoded> = [];
   if (prompt.length > 0) out.push({ role: "system", content: prompt });
+  /** Images of the tool results since the last other message. */
+  let attached: Array<Prompt.FilePartEncoded> = [];
+  const attach = () => {
+    if (attached.length === 0) return;
+    out.push({
+      role: "user",
+      content: [{ type: "text", text: "Attached image(s) from tool result:" }, ...attached],
+    });
+    attached = [];
+  };
   for (const message of messages) {
+    if (message.role !== "toolResult") attach();
     switch (message.role) {
       case "system":
         break;
@@ -262,7 +280,24 @@ const promptOf = (messages: ReadonlyArray<Message>): Prompt.RawInput => {
         });
         break;
       }
-      case "toolResult":
+      case "toolResult": {
+        let result: string;
+        if (images) {
+          const text: Array<string> = [];
+          let imaged = false;
+          for (const part of message.content) {
+            if (part.type === "text") text.push(part.text);
+            else {
+              imaged = true;
+              attached.push({ type: "file", mediaType: part.mimeType, data: part.data });
+            }
+          }
+          result = text.length === 0 && imaged ? "(see attached image)" : text.join("\n");
+        } else {
+          result = message.content
+            .map((part) => (part.type === "text" ? part.text : `[image ${part.mimeType}]`))
+            .join("\n");
+        }
         out.push({
           role: "tool",
           content: [
@@ -271,15 +306,15 @@ const promptOf = (messages: ReadonlyArray<Message>): Prompt.RawInput => {
               id: message.toolCallId,
               name: message.toolName,
               isFailure: message.isError,
-              result: message.content
-                .map((part) => (part.type === "text" ? part.text : `[image ${part.mimeType}]`))
-                .join("\n"),
+              result,
             },
           ],
         });
         break;
+      }
     }
   }
+  attach();
   return out;
 };
 
@@ -463,7 +498,7 @@ const streamWith =
     // oxlint-disable-next-line effecttsgo/unsafe-effect-type-assertion -- tool calls are not resolved here, so the toolkit's handlers are never needed
     const streamed = languageModel
       .streamText({
-        prompt: promptOf(context.messages),
+        prompt: promptOf(context.messages, model.input.includes("image")),
         toolkit: toolkitOf(tools),
         disableToolCallResolution: true,
         toolCallValidation: "deferred",
