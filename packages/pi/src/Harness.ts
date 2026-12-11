@@ -39,6 +39,7 @@ import {
   type EntryRecord,
   type HarnessInspection,
   type HarnessSettings,
+  type HookApi,
   type ModelRef,
   type Report,
   type SettledSubmissionRecord,
@@ -64,7 +65,12 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { CODEMODE_TOOL, makeExtension as makeCodeMode, type Programmed } from "./CodeMode.ts";
 import { ConversationNotFound, NotOnHarness, PiError } from "./Errors.ts";
-import type { AnyExtension, ExtensionImpl, ExtensionRequirements } from "./Extension.ts";
+import type {
+  AnyExtension,
+  ConversationName,
+  ExtensionImpl,
+  ExtensionRequirements,
+} from "./Extension.ts";
 import { mcpExtensionName, mcpRegistrations, mcpToolName } from "./internal/mcp.ts";
 import { fromPi, messageOf } from "./internal/promise.ts";
 import {
@@ -587,14 +593,62 @@ export const Harness = <
       const all = options.grants ?? [];
       if (all.length === 0) return undefined;
       // A conversation is its process's session, by name.
-      const harness = yield* Effect.promise(() => opened!);
-      const doc = yield* fromPi((context) => harness.snapshot(ConversationNames, context));
-      const name = Object.entries(doc?.names ?? {}).find(([, id]) => id === conversationId)?.[0];
+      const name = yield* fromPi((context) =>
+        nameOf(Number(conversationId) as ConversationId, context),
+      );
       return name === undefined ? undefined : yield* grantedEnv(grantsOf(all, name), undefined);
     });
     const captured = yield* Effect.context<never>();
 
     let opened: Promise<PiHarness> | undefined;
+
+    /**
+     * Each conversation's name, by id, for the life of the instance. A name
+     * is given only in the commit that creates its conversation and leaves
+     * only with it, so the names document is read on a miss, once per id per
+     * instance, and never per model call or hook. `undefined` is a
+     * conversation without a name.
+     */
+    const namesById = new Map<ConversationId, string | undefined>();
+    const learnNames = (names: Readonly<Record<string, number>>) => {
+      for (const [name, id] of Object.entries(names)) namesById.set(id as ConversationId, name);
+    };
+    const nameOf = async (id: ConversationId, context: PiContext): Promise<string | undefined> => {
+      if (namesById.has(id)) return namesById.get(id);
+      const doc = await (await opened!).snapshot(ConversationNames, context);
+      learnNames(doc?.names ?? {});
+      if (!namesById.has(id)) namesById.set(id, undefined);
+      return namesById.get(id);
+    };
+    /** A conversation as hooks and `ModelRequest` name it: its name, or its id for one without. */
+    const conversationName = async (
+      id: ConversationId,
+      context: PiContext,
+    ): Promise<ConversationName> => (await nameOf(id, context)) ?? String(id);
+
+    /**
+     * Pi names each conversation's model requests by a provider session id of
+     * its own, which it never changes; a round finds its conversation through
+     * it. Read once per conversation per instance, before its first request.
+     */
+    const sessionsByConversation = new Map<ConversationId, string>();
+    const conversationsBySession = new Map<string, ConversationId>();
+    /** Note the session and name of the conversation about to call its model. */
+    const noteRound = async (api: HookApi, context: PiContext) => {
+      const id = api.conversationId;
+      if (!sessionsByConversation.has(id)) {
+        const doc = await api.snapshot(ProviderDoc, id, context);
+        if (doc !== undefined) {
+          sessionsByConversation.set(id, doc.sessionId);
+          conversationsBySession.set(doc.sessionId, id);
+        }
+      }
+      await nameOf(id, context);
+    };
+    const conversationOfSession = (sessionId: string | undefined) => {
+      const id = sessionId === undefined ? undefined : conversationsBySession.get(sessionId);
+      return id === undefined ? undefined : (namesById.get(id) ?? String(id));
+    };
     let wake: Alchemy.Callback<{}> | undefined;
     // Waiters for Pi to report that nothing can run now (idle, or asleep
     // until `at`): an alarm works until then and re-arms for `at`.
@@ -655,10 +709,7 @@ export const Harness = <
             signal ? { signal } : undefined,
           ) as never;
 
-        // Pi names each conversation's model requests by a provider session
-        // id of its own; a round finds its session through it.
-        const conversationsBySession = new Map<string, string>();
-        const guardsRounds = models.some(({ model }) => model.middleware.length > 0);
+        // A round acts as the session of the conversation it runs for.
         const roundOf =
           (service: ModelService): RoundModel =>
           (sessionId) =>
@@ -669,7 +720,7 @@ export const Harness = <
             return Effect.flatMap(
               conversation === undefined || acting === undefined
                 ? Effect.succeed(undefined)
-                : Effect.orDie(acting(conversation)),
+                : Effect.orDie(acting(String(conversation))),
               (as) => service.round(as)(effect),
             );
           };
@@ -694,6 +745,7 @@ export const Harness = <
                 runModel,
                 languageModel.options,
                 model.middleware.length > 0 ? roundOf(languageModel) : undefined,
+                conversationOfSession,
               ),
             );
           }
@@ -752,22 +804,21 @@ export const Harness = <
             ...compile(entry),
             ...callersOf("tools", entry.tool.toolName),
           })),
-          // Before each request, note which conversation its provider session id is.
-          ...(guardsRounds
-            ? {
-                hooks: [
-                  hook(GenerationTask, {
-                    beforeRequest: async (_request, api, context) => {
-                      const doc = await api.snapshot(ProviderDoc, api.conversationId, context);
-                      if (doc !== undefined) {
-                        conversationsBySession.set(doc.sessionId, String(api.conversationId));
-                      }
-                      return undefined;
-                    },
-                  }),
-                ],
-              }
-            : {}),
+          // Before each model call, note which conversation its provider session id is.
+          hooks: [
+            hook(GenerationTask, {
+              beforeRequest: async (_request, api, context) => {
+                await noteRound(api, context);
+                return undefined;
+              },
+            }),
+            hook(CompactionTask, {
+              beforeCompact: async (_compaction, api, context) => {
+                await noteRound(api, context);
+                return undefined;
+              },
+            }),
+          ],
         };
         const piExtensions: PiExtension[] = extensions.map(({ extension, impl, tools }) => {
           const sections: PromptSection[] = [
@@ -805,7 +856,10 @@ export const Harness = <
                 ...(toolHooks.beforeRequest
                   ? {
                       beforeRequest: async (request, api, context) => {
-                        const result = await runHook(toolHooks.beforeRequest!(request));
+                        const conversation = await conversationName(api.conversationId, context);
+                        const result = await runHook(
+                          toolHooks.beforeRequest!({ messages: request.messages, conversation }),
+                        );
                         if (result === undefined || !("stop" in result)) return result as never;
                         return stopRun(
                           extension.extensionName,
@@ -817,10 +871,26 @@ export const Harness = <
                     }
                   : {}),
                 ...(toolHooks.afterResponse
-                  ? { afterResponse: (message) => runHook(toolHooks.afterResponse!(message)) }
+                  ? {
+                      afterResponse: async (message, api, context) =>
+                        runHook(
+                          toolHooks.afterResponse!(
+                            message,
+                            await conversationName(api.conversationId, context),
+                          ),
+                        ),
+                    }
                   : {}),
                 ...(toolHooks.onYield
-                  ? { onYield: (answer) => runHook(toolHooks.onYield!(answer)) }
+                  ? {
+                      onYield: async (answer, api, context) =>
+                        runHook(
+                          toolHooks.onYield!(
+                            answer,
+                            await conversationName(api.conversationId, context),
+                          ),
+                        ),
+                    }
                   : {}),
               }),
             );
@@ -1377,6 +1447,7 @@ export const Harness = <
                   context,
                 ),
               );
+              if (name !== undefined) namesById.set(fork.id, name);
               return conversationOf(fork.id);
             }),
           ),
@@ -1436,7 +1507,10 @@ export const Harness = <
 
     const namedId = (harness: PiHarness, name: string) =>
       fromPi((context) => harness.snapshot(ConversationNames, context)).pipe(
-        Effect.map((doc) => doc?.names[name] as ConversationId | undefined),
+        Effect.map((doc) => {
+          learnNames(doc?.names ?? {});
+          return doc?.names[name] as ConversationId | undefined;
+        }),
       );
 
     const conversationByName = (name: string) =>
@@ -1506,6 +1580,10 @@ export const Harness = <
                 delete names.names[name];
               }, context),
             );
+            namesById.delete(id);
+            const session = sessionsByConversation.get(id);
+            sessionsByConversation.delete(id);
+            if (session !== undefined) conversationsBySession.delete(session);
             yield* arm(harness);
           }),
         ),
@@ -1533,6 +1611,7 @@ export const Harness = <
                 context,
               ),
             );
+            namesById.set(conversation.id, name);
             return conversationOf(conversation.id);
           }),
         ),
@@ -1559,7 +1638,10 @@ export const Harness = <
         ),
       listConversations: Effect.flatMap(open, (harness) =>
         fromPi((context) => harness.snapshot(ConversationNames, context)).pipe(
-          Effect.map((doc) => ({ ...doc?.names }) as Record<string, ConversationId>),
+          Effect.map((doc) => {
+            learnNames(doc?.names ?? {});
+            return { ...doc?.names } as Record<string, ConversationId>;
+          }),
         ),
       ),
       usage: Effect.flatMap(open, (harness) => fromPi((context) => harness.usage(context))),

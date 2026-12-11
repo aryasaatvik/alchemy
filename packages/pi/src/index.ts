@@ -17,6 +17,7 @@ export {
   stop,
   Extension,
   type AnyExtension,
+  type ConversationName,
   type ExtensionClass,
   type ExtensionImpl,
   type ExtensionSpec,

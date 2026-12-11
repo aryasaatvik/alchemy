@@ -5,6 +5,11 @@ import * as Context from "effect/Context";
 export interface ModelRequest {
   readonly messages: ReadonlyArray<Message>;
   readonly sessionId: string | undefined;
+  /**
+   * The conversation the call runs for, named as generation hooks name it
+   * (`ConversationName`). `undefined` outside a harness.
+   */
+  readonly conversation: string | undefined;
   readonly signal: AbortSignal | undefined;
 }
 

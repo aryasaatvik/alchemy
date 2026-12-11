@@ -58,6 +58,13 @@ export type RoundModel = (
   sessionId: string | undefined,
 ) => <A, E>(effect: Effect.Effect<A, E>) => Effect.Effect<A, unknown, RuntimeContext>;
 
+/**
+ * The name of the conversation whose rounds Pi sends under a provider session
+ * id, as `Pi.ModelRequest` gives it; `undefined` for one the harness has not
+ * seen a request of.
+ */
+export type ConversationOf = (sessionId: string | undefined) => string | undefined;
+
 /** Runs the model's Effect where the harness was yielded. */
 export type RunModel = <A, E>(
   effect: Effect.Effect<A, E, RuntimeContext>,
@@ -296,7 +303,12 @@ const toolkitOf = (
  * Stream one answer from an Effect `LanguageModel` as Pi's events.
  */
 const streamWith =
-  (languageModel: LanguageModel.LanguageModel, run: RunModel, round: RoundModel | undefined) =>
+  (
+    languageModel: LanguageModel.LanguageModel,
+    run: RunModel,
+    round: RoundModel | undefined,
+    conversationOf: ConversationOf | undefined,
+  ) =>
   (
     model: Model<string>,
     context: TranscriptContext,
@@ -464,6 +476,7 @@ const streamWith =
       Effect.provideService(ModelRequest, {
         messages: context.messages,
         sessionId: options?.sessionId,
+        conversation: conversationOf?.(options?.sessionId),
         signal: options?.signal,
       }),
     );
@@ -505,8 +518,9 @@ export const makeProvider = (
   run: RunModel,
   options: ModelOptions = {},
   round?: RoundModel,
+  conversationOf?: ConversationOf,
 ): Provider => {
-  const stream = streamWith(languageModel, run, round);
+  const stream = streamWith(languageModel, run, round, conversationOf);
   return createProvider({
     id: name,
     name,

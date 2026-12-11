@@ -41,6 +41,14 @@ export interface SectionInput {
   readonly conversationId: ConversationId;
 }
 
+/**
+ * A conversation as a generation hook and `Pi.ModelRequest` name it: the
+ * name it was created with (`createConversation({ name })`, `fork`), which
+ * `conversationByName` finds it by. A conversation without one, such as
+ * Pi's root (`root()`), is its id as a string: the root's is `"1"`.
+ */
+export type ConversationName = string;
+
 /** Renders a dynamic section; `undefined` leaves it out. */
 export type SectionRender = (
   input: SectionInput,
@@ -71,22 +79,29 @@ export interface ExtensionImpl {
     ) => Effect.Effect<ToolExecutionResult | undefined, never, ExtensionServices>;
     /**
      * Replace the messages of one model request, or end the run before it
-     * is sent (`Pi.stop(reason)`).
+     * is sent (`Pi.stop(reason)`). `conversation` is the name of the
+     * conversation the request runs for ({@link ConversationName}).
      */
     readonly beforeRequest?: (request: {
       readonly messages: ReadonlyArray<Message>;
+      readonly conversation: ConversationName;
     }) => Effect.Effect<
       { readonly messages: ReadonlyArray<Message> } | Stop | undefined,
       never,
       ExtensionServices
     >;
-    /** Observe each answer. */
+    /** Observe each answer of the conversation named `conversation`. */
     readonly afterResponse?: (
       message: AssistantMessage,
+      conversation: ConversationName,
     ) => Effect.Effect<void, never, ExtensionServices>;
-    /** Keep a run going with another user message instead of ending it. */
+    /**
+     * Keep a run of the conversation named `conversation` going with another
+     * user message instead of ending it.
+     */
     readonly onYield?: (
       answer: AssistantMessage,
+      conversation: ConversationName,
     ) => Effect.Effect<{ readonly continue: string } | undefined, never, ExtensionServices>;
     /**
      * Before Pi summarizes older entries: decline the compaction, or give
