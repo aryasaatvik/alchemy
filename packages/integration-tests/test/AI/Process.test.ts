@@ -877,6 +877,11 @@ const Replies = Layer.effect(
         { type: "text-start", id: "t" },
         { type: "text-delta", id: "t", delta: "ok" },
         { type: "text-end", id: "t" },
+        {
+          type: "finish",
+          reason: "stop",
+          usage: { inputTokens: { uncached: 1 }, outputTokens: { total: 1 } },
+        },
       ) as never,
   }),
 );
