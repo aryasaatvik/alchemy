@@ -77,6 +77,7 @@ import {
   functionLogGroupGuard,
   renderFunctionPolicy,
 } from "./FunctionPolicy.ts";
+import { reconcileFunctionUrlPermissions } from "./FunctionUrlPermissions.ts";
 import {
   isResponseStreaming,
   makeFunctionHttpHandler,
@@ -3127,70 +3128,6 @@ export const FunctionProvider = (options?: {
         }
       });
 
-      const publicUrlAccessStatementId = "FunctionURLAllowPublicAccess";
-      const publicUrlInvokeStatementId = "FunctionURLAllowPublicInvoke";
-
-      const removePublicFunctionUrlPermissions = Effect.fn(function* (
-        functionName: string,
-        qualifier: string | undefined,
-      ) {
-        const removePermission = (StatementId: string) =>
-          Lambda.removePermission({
-            FunctionName: functionName,
-            Qualifier: qualifier,
-            StatementId,
-          }).pipe(Effect.catchTag("ResourceNotFoundException", () => Effect.void));
-        yield* Effect.all(
-          [
-            removePermission(publicUrlAccessStatementId),
-            removePermission(publicUrlInvokeStatementId),
-          ],
-          { concurrency: "unbounded" },
-        );
-      });
-
-      const upsertPermission = (permission: Lambda.AddPermissionRequest) =>
-        Lambda.addPermission(permission).pipe(
-          Effect.catchTag("ResourceConflictException", () =>
-            Effect.gen(function* () {
-              yield* Lambda.removePermission({
-                FunctionName: permission.FunctionName,
-                Qualifier: permission.Qualifier,
-                StatementId: permission.StatementId,
-              }).pipe(Effect.catchTag("ResourceNotFoundException", () => Effect.void));
-              yield* Lambda.addPermission(permission);
-            }),
-          ),
-          retryFunctionMutation,
-        );
-
-      const upsertPublicFunctionUrlPermissions = Effect.fn(function* (
-        functionName: string,
-        qualifier: string | undefined,
-      ) {
-        yield* Effect.all(
-          [
-            upsertPermission({
-              FunctionName: functionName,
-              Qualifier: qualifier,
-              StatementId: publicUrlAccessStatementId,
-              Action: "lambda:InvokeFunctionUrl",
-              Principal: "*",
-              FunctionUrlAuthType: "NONE",
-            }),
-            upsertPermission({
-              FunctionName: functionName,
-              Qualifier: qualifier,
-              StatementId: publicUrlInvokeStatementId,
-              Action: "lambda:InvokeFunction",
-              Principal: "*",
-              InvokedViaFunctionUrl: true,
-            }),
-          ],
-          { concurrency: "unbounded" },
-        );
-      });
-
       const deleteFunctionUrl = Effect.fn(function* (
         functionName: string,
         qualifier: string | undefined,
@@ -3203,10 +3140,8 @@ export const FunctionProvider = (options?: {
           retryFunctionMutation,
           Effect.catchTag("ResourceNotFoundException", () => Effect.void),
         );
-        yield* Effect.all([
-          deleteUrlConfig,
-          removePublicFunctionUrlPermissions(functionName, qualifier),
-        ]);
+        yield* deleteUrlConfig;
+        yield* reconcileFunctionUrlPermissions(functionName, qualifier, undefined);
         yield* Effect.logDebug(`deleted function url config ${functionName}`);
       });
 
@@ -3248,7 +3183,7 @@ export const FunctionProvider = (options?: {
             Cors: desired.cors ?? (shouldClearCors ? {} : undefined),
             InvokeMode: desired.invokeMode,
           } satisfies Lambda.CreateFunctionUrlConfigRequest | Lambda.UpdateFunctionUrlConfigRequest;
-          const { FunctionUrl } = yield* Lambda.createFunctionUrlConfig(config).pipe(
+          const { FunctionUrl, FunctionArn } = yield* Lambda.createFunctionUrlConfig(config).pipe(
             Effect.catchTag("ResourceConflictException", () =>
               // An omitted Cors leaves the URL's CORS as-is; clear it so CORS
               // added out-of-band is removed.
@@ -3257,11 +3192,11 @@ export const FunctionProvider = (options?: {
             retryFunctionMutation,
           );
 
-          if (desired.authType === "NONE") {
-            yield* upsertPublicFunctionUrlPermissions(functionName, qualifier);
-          } else {
-            yield* removePublicFunctionUrlPermissions(functionName, qualifier);
-          }
+          yield* reconcileFunctionUrlPermissions(
+            functionName,
+            qualifier,
+            desired.authType === "NONE" ? FunctionArn : undefined,
+          );
 
           yield* Effect.logDebug(`created function url config ${functionName}`);
           return FunctionUrl;
