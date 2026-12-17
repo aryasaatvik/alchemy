@@ -281,10 +281,14 @@ describe("integration build provenance", () => {
       );
       await writeFile(
         join(directory, "pnpm-workspace.yaml"),
-        'packages: ["packages/*", "submodules/distilled/packages/*"]\noverrides: { effect: "4.0.5" }\n',
+        'packages: ["packages/*", "submodules/distilled/packages/*"]\noverrides: { effect: "4.0.5" }\nverifyDepsBeforeRun: false\n',
       );
       await writeFile(join(directory, ".gitignore"), "artifacts/\nnode_modules\n");
-      await symlink(join(repositoryRoot, "node_modules"), join(directory, "node_modules"), "dir");
+      // pnpm can prune the fixture's node_modules before running a build. Only lend it the compilers.
+      const bin = join(directory, "node_modules", ".bin");
+      await mkdir(bin, { recursive: true });
+      await symlink(join(repositoryRoot, "node_modules/typescript/bin/tsc"), join(bin, "tsc"));
+      await symlink(join(repositoryRoot, "node_modules/tsrs/bin/tsrs"), join(bin, "tsrs"));
       await mkdir(join(packageDirectory, "src"));
       await writeFile(join(packageDirectory, "src", "index.ts"), "export {};\n");
       await writeFile(
