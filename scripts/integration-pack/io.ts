@@ -7,10 +7,15 @@ export const readManifest = async (path: string): Promise<PackageManifest> =>
 
 export const run = async (
   command: ReadonlyArray<string>,
-  options: { readonly cwd: string; readonly quiet?: boolean },
+  options: {
+    readonly cwd: string;
+    readonly quiet?: boolean;
+    readonly env?: Record<string, string>;
+  },
 ): Promise<string> => {
   const child = Bun.spawn([...command], {
     cwd: options.cwd,
+    env: { ...process.env, ...options.env },
     stdout: options.quiet ? "pipe" : "inherit",
     stderr: "inherit",
   });

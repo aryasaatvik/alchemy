@@ -23,10 +23,11 @@ runtime, AI and Pi, and SDK archives as one dependency closure. The Distilled gi
 2. Run workspace typecheck, owning provider and runtime suites, and compatibility fixtures for
    stored state and in-flight executions.
 3. Pack with the Bun, Node and pnpm versions in the producer manifest. Consumer verification
-   installs the archives in a fresh directory and exercises declarations and runtime imports.
+   installs the archives in fresh directories and exercises declarations and runtime imports.
+   Both probes share a temporary Bun install cache that is removed on success or failure.
 
    ```sh
-   mise x bun@1.3.13 node@24 pnpm@12.15.0 -- bun run pack:integration -- --verify consumer
+   mise x bun@1.4.4 node@24 pnpm@12.15.0 -- bun run pack:integration -- --verify consumer
    ```
 
 4. Install the receipt’s complete set as `file:` catalog entries and overrides in a disposable

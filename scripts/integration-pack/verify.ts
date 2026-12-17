@@ -488,6 +488,12 @@ const hostSuppliedPeers = [
   "@alchemy.run/cloudflare",
 ] as const;
 
+const installConsumer = (cwd: string, cacheDir: string) =>
+  run(["bun", "install", "--ignore-scripts", "--backend=copyfile"], {
+    cwd,
+    env: { BUN_INSTALL_CACHE_DIR: cacheDir },
+  });
+
 /**
  * Bundle and load a root `@alchemy.run/aws` import with `bun build --target
  * node` in a consumer that has not installed the optional framework peers.
@@ -496,6 +502,7 @@ const verifyRootBundle = async (
   artifact: string,
   manifest: PackageManifest,
   dependencies: ConsumerDependencies,
+  cacheDir: string,
 ): Promise<void> => {
   const consumerManifest = freshConsumerManifest(artifact, manifest, {
     ...dependencies,
@@ -511,7 +518,7 @@ const verifyRootBundle = async (
       `${JSON.stringify(consumerManifest, null, 2)}\n`,
     );
     await writeFile(join(consumer, "consumer-root-bundle.ts"), rootBundleConsumer());
-    await run(["bun", "install", "--ignore-scripts", "--backend=copyfile"], { cwd: consumer });
+    await installConsumer(consumer, cacheDir);
     await run(
       [
         "bun",
@@ -614,9 +621,9 @@ export const verifyFreshConsumer = async (
     // Bun loads .env automatically; the runtime checks set their own
     // environment and must not be steered by an ambient file.
     await writeFile(join(consumer, ".env"), "AWS_REGION=ap-south-1\n");
-    await run(["bun", "install", "--ignore-scripts", "--backend=copyfile"], {
-      cwd: consumer,
-    });
+    // Both probes reuse downloads, but this pack's archives leave with the temporary consumer.
+    const cacheDir = join(consumer, ".bun-cache");
+    await installConsumer(consumer, cacheDir);
     // Use the installed producer compiler, whose exact version is locked,
     // rather than resolving a new compiler while validating an artifact.
     await run([resolve(import.meta.dir, "../../node_modules/.bin/tsc"), "-p", "tsconfig.json"], {
@@ -626,10 +633,10 @@ export const verifyFreshConsumer = async (
     await run(["bun", "consumer-bootstrap.ts"], { cwd: consumer });
     await run(["node", "consumer-node.mjs"], { cwd: consumer });
     await run(["node", "--conditions=module", "consumer-node.mjs"], { cwd: consumer });
+    await verifyRootBundle(artifact, manifest, dependencies, cacheDir);
   } finally {
     await rm(consumer, { recursive: true, force: true });
   }
-  await verifyRootBundle(artifact, manifest, dependencies);
 };
 
 export const sha256 = async (path: string): Promise<string> => {
