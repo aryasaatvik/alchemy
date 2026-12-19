@@ -33,7 +33,6 @@ import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import type * as rolldown from "rolldown";
 import { Credentials, makeAssumeRoleResolver } from "./Credentials.ts";
-import { fromRuntimeEnv } from "./Endpoint.ts";
 import { AWSEnvironment } from "./Environment.ts";
 import { AccessKey } from "./IAM/AccessKey.ts";
 import { OpenIDConnectProvider } from "./IAM/OpenIDConnectProvider.ts";
@@ -49,7 +48,6 @@ const operationContext = Context.pick(
   Region,
   HttpClient.HttpClient,
   Endpoint.Endpoint,
-  Endpoint.ServiceEndpoint,
   Retry,
   SigningKeyCache,
   ResponseValidation,
@@ -67,7 +65,7 @@ const resolveOperation = <A, E>(operation: Effect.Effect<A, E>) =>
     Effect.updateContext((context: Context.Context<never>) => operationContext(context)),
   );
 
-const bindingRuntimeEndpoints = fromRuntimeEnv.pipe(Layer.orDie);
+const bindingRuntimeEndpoint = Endpoint.fromEnv();
 
 const requestHttpClient = Layer.succeed(
   HttpClient.HttpClient,
@@ -700,7 +698,7 @@ const withWebIdentity = Effect.fn(function* <Op>(
     Effect.provide([
       credentials,
       Layer.succeed(Region, callRegion as Effect.Effect<RegionName>),
-      bindingRuntimeEndpoints,
+      bindingRuntimeEndpoint,
       requestHttpClient,
     ]),
     // The web-token provider loads on first use and fails with `SdkError`
@@ -784,7 +782,7 @@ export const withCredentials: <Op>(
       roleArn: Effect.succeed(roleArn),
       base,
       region: stsRegion,
-    }).pipe(Effect.provide(bindingRuntimeEndpoints)),
+    }).pipe(Effect.provide(bindingRuntimeEndpoint)),
   );
   const callRegion =
     region !== undefined
@@ -794,7 +792,7 @@ export const withCredentials: <Op>(
     Effect.provide([
       Layer.succeed(Credentials, credentials),
       Layer.succeed(Region, callRegion as Effect.Effect<RegionName>),
-      bindingRuntimeEndpoints,
+      bindingRuntimeEndpoint,
       requestHttpClient,
     ]),
     orDieCredentialsUnavailable("AWS"),

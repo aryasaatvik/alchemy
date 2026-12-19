@@ -32,7 +32,7 @@ export const AWS_ENDPOINT_URL = Config.String("AWS_ENDPOINT_URL").pipe(
 
 /**
  * Runtime environment variable carrying per-service endpoints as a JSON
- * object keyed by SDK service ID (see `Endpoint.ServiceEndpoints`). The
+ * object keyed by the application for its scoped client layers. The
  * local Lambda provider sets it from `providers({ local: { lambda } })`.
  */
 export const AWS_SERVICE_ENDPOINTS_ENV_VAR = "ALCHEMY_AWS_SERVICE_ENDPOINTS";

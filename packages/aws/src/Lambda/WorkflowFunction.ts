@@ -1,5 +1,5 @@
 import { Credentials } from "@distilled.cloud/aws/Credentials";
-import { Endpoint, ServiceEndpoint } from "@distilled.cloud/aws/Endpoint";
+import { Endpoint } from "@distilled.cloud/aws/Endpoint";
 import * as Lambda from "@distilled.cloud/aws/lambda";
 import { Region } from "@distilled.cloud/aws/Region";
 import { Retry } from "@distilled.cloud/aws/Retry";
@@ -482,7 +482,6 @@ const awsOperationContext = Effect.context<LambdaServices>().pipe(
       Region,
       HttpClient.HttpClient,
       Endpoint,
-      ServiceEndpoint,
       Retry,
       SigningKeyCache,
       ResponseValidation,

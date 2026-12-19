@@ -147,6 +147,7 @@ import {
   flociDual,
   flociServices,
   type LocalProfile,
+  sesDual,
 } from "./Local/FlociServices.ts";
 import { captureAwsEnvironment, pinCollectionEnvironment } from "./Local/ProviderContext.ts";
 import * as Location from "./Location/index.ts";
@@ -238,21 +239,6 @@ export class Providers extends Provider.ProviderCollection<Providers>()("AWS") {
 
 /** Options for {@link providers}. */
 export interface ProvidersOptions {
-  /**
-   * Route individual AWS services to their own endpoints, keyed by SDK
-   * service ID (`"SESv2"`, `"Service Quotas"`; matched case- and
-   * punctuation-insensitively). Applies to every provider, the stack
-   * program, and — in a dev run — the local emulator context, where
-   * services without an entry keep the emulator endpoint.
-   *
-   * @example
-   * ```ts
-   * AWS.providers({
-   *   serviceEndpoints: { SES: "http://127.0.0.1:8800/ses" },
-   * });
-   * ```
-   */
-  readonly serviceEndpoints?: Endpoint.ServiceEndpoints;
   /** Caller-selected emulator identity, endpoint, and Lambda placement. */
   readonly local?: LocalProfile;
 }
@@ -1750,27 +1736,27 @@ export const providers = (options: ProvidersOptions = {}) =>
             SecretsManager.RotationScheduleProvider(),
           ),
           flociDual(SecretsManager.Secret, () => SecretsManager.SecretProvider()),
-          flociDual(SES.AccountSettings, () => SES.AccountSettingsProvider()),
-          flociDual(SES.ActiveReceiptRuleSet, () => SES.ActiveReceiptRuleSetProvider()),
-          flociDual(SES.ConfigurationSetEventDestination, () =>
+          sesDual(SES.AccountSettings, () => SES.AccountSettingsProvider()),
+          sesDual(SES.ActiveReceiptRuleSet, () => SES.ActiveReceiptRuleSetProvider()),
+          sesDual(SES.ConfigurationSetEventDestination, () =>
             SES.ConfigurationSetEventDestinationProvider(),
           ),
-          flociDual(SES.ConfigurationSet, () => SES.ConfigurationSetProvider()),
-          flociDual(SES.ContactList, () => SES.ContactListProvider()),
-          flociDual(SES.Contact, () => SES.ContactProvider()),
-          flociDual(SES.CustomVerificationEmailTemplate, () =>
+          sesDual(SES.ConfigurationSet, () => SES.ConfigurationSetProvider()),
+          sesDual(SES.ContactList, () => SES.ContactListProvider()),
+          sesDual(SES.Contact, () => SES.ContactProvider()),
+          sesDual(SES.CustomVerificationEmailTemplate, () =>
             SES.CustomVerificationEmailTemplateProvider(),
           ),
-          flociDual(SES.DedicatedIpPool, () => SES.DedicatedIpPoolProvider()),
-          flociDual(SES.EmailIdentity, () => SES.EmailIdentityProvider()),
-          flociDual(SES.EmailIdentityPolicy, () => SES.EmailIdentityPolicyProvider()),
-          flociDual(SES.EmailTemplate, () => SES.EmailTemplateProvider()),
-          flociDual(SES.MultiRegionEndpoint, () => SES.MultiRegionEndpointProvider()),
-          flociDual(SES.ReceiptFilter, () => SES.ReceiptFilterProvider()),
-          flociDual(SES.ReceiptRule, () => SES.ReceiptRuleProvider()),
-          flociDual(SES.ReceiptRuleSet, () => SES.ReceiptRuleSetProvider()),
-          flociDual(SES.Tenant, () => SES.TenantProvider()),
-          flociDual(SES.TenantResourceAssociation, () => SES.TenantResourceAssociationProvider()),
+          sesDual(SES.DedicatedIpPool, () => SES.DedicatedIpPoolProvider()),
+          sesDual(SES.EmailIdentity, () => SES.EmailIdentityProvider()),
+          sesDual(SES.EmailIdentityPolicy, () => SES.EmailIdentityPolicyProvider()),
+          sesDual(SES.EmailTemplate, () => SES.EmailTemplateProvider()),
+          sesDual(SES.MultiRegionEndpoint, () => SES.MultiRegionEndpointProvider()),
+          sesDual(SES.ReceiptFilter, () => SES.ReceiptFilterProvider()),
+          sesDual(SES.ReceiptRule, () => SES.ReceiptRuleProvider()),
+          sesDual(SES.ReceiptRuleSet, () => SES.ReceiptRuleSetProvider()),
+          sesDual(SES.Tenant, () => SES.TenantProvider()),
+          sesDual(SES.TenantResourceAssociation, () => SES.TenantResourceAssociationProvider()),
           flociDual(SNS.PlatformApplication, () => SNS.PlatformApplicationProvider()),
           // Dual: glue onto the (dual) SNS Topic — a live subscribe with a
           // floci topic ARN fails with InvalidParameterException: TopicArn.
@@ -2257,11 +2243,6 @@ export const providers = (options: ProvidersOptions = {}) =>
     Layer.provideMerge(Layer.fresh(Region.fromEnvironment)),
     Layer.provideMerge(Layer.fresh(Credentials.fromEnvironment)),
     Layer.provideMerge(Layer.fresh(Endpoint.fromEnvironment)),
-    Layer.provideMerge(
-      options.serviceEndpoints && Object.keys(options.serviceEndpoints).length > 0
-        ? Endpoint.services(options.serviceEndpoints)
-        : Layer.empty,
-    ),
     Layer.provideMerge(providedOrDefault()),
     Layer.provideMerge(AwsAuth),
     Layer.provideMerge(CredentialsStoreLive),
@@ -2289,11 +2270,7 @@ export const providers = (options: ProvidersOptions = {}) =>
           Effect.map((mode) => (mode === "local" ? Layer.merge(base, flociServices()) : base)),
         ),
       ),
-    Layer.provideMerge(
-      options.local === undefined && options.serviceEndpoints === undefined
-        ? Layer.empty
-        : awsSessionConfig(options),
-    ),
+    Layer.provideMerge(options.local === undefined ? Layer.empty : awsSessionConfig(options)),
     Layer.orDie,
   );
 

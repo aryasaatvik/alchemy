@@ -23,7 +23,6 @@ import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Scope from "effect/Scope";
-import { fromRuntimeEnv } from "../Endpoint.ts";
 import { AWS_ENDPOINT_URL, AWSEnvironment } from "../Environment.ts";
 import { registerLambdaExtension } from "../Lambda/RuntimeExtension.ts";
 import { SecretEnvLive } from "../Lambda/SecretEnv.ts";
@@ -71,7 +70,6 @@ export const bootstrap = async (entrypoint: unknown): Promise<unknown> => {
       );
       const region = yield* Region.Region;
       const endpoint = yield* Endpoint.Endpoint;
-      const serviceEndpoint = yield* Endpoint.ServiceEndpoint;
       const httpClient = yield* HttpClient.HttpClient;
       const configProvider = yield* ConfigProvider.ConfigProvider;
       return yield* Effect.cached(
@@ -101,7 +99,6 @@ export const bootstrap = async (entrypoint: unknown): Promise<unknown> => {
               Layer.succeed(Credentials.Credentials, credentials),
               Layer.succeed(Region.Region, region),
               Layer.succeed(Endpoint.Endpoint, endpoint),
-              Layer.succeed(Endpoint.ServiceEndpoint, serviceEndpoint),
               Layer.succeed(HttpClient.HttpClient, httpClient),
               Layer.succeed(ConfigProvider.ConfigProvider, configProvider),
             ),
@@ -117,7 +114,7 @@ export const bootstrap = async (entrypoint: unknown): Promise<unknown> => {
     Layer.provideMerge(awsEnvironment),
     Layer.provideMerge(Credentials.fromEnv()),
     Layer.provideMerge(Region.fromEnv()),
-    Layer.provideMerge(fromRuntimeEnv),
+    Layer.provideMerge(Endpoint.fromEnv()),
     Layer.provideMerge(platform),
     Layer.provideMerge(RuntimeConfigProviderLive),
     // Secrets the function's configuration only names, read into
