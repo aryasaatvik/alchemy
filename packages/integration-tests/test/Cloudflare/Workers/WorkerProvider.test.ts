@@ -1,8 +1,14 @@
+import * as Cloudflare from "@alchemy.run/cloudflare";
+import { CloudflareEnvironment } from "@alchemy.run/cloudflare/CloudflareEnvironment";
+import { CloudflareTelemetryCompatibilityError } from "@alchemy.run/cloudflare/Workers/Telemetry";
 import { relativeWorkerMain } from "@alchemy.run/cloudflare/Workers/Worker";
 import {
   checkPlannedWorkerExports,
+  buildDurableObjectExports,
   encodeDurableObjectTags,
+  getDurableObjectBindings,
   getDurableObjectTagMap,
+  LiveWorkerProvider,
   normalizeStateDomains,
   orderObservedWorkerRoutes,
   resolveWorkerDomain,
@@ -14,11 +20,50 @@ import {
   shouldObserveWorkerRoutes,
   stateCustomDomains,
   stateWorkerDomain,
+  workerEntrypointExports,
 } from "@alchemy.run/cloudflare/Workers/WorkerProvider";
 import { describe, expect, test } from "@alchemy.run/test";
+import * as Test from "@alchemy.run/test/Alchemy";
 import { deepEqual } from "alchemy/Diff";
+import * as Provider from "alchemy/Provider";
+import * as Stack from "alchemy/Stack";
+import { Stage } from "alchemy/Stage";
+import { inMemoryState } from "alchemy/State";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as HttpClient from "effect/http/HttpClient";
+import * as Layer from "effect/Layer";
 import * as Result from "effect/Result";
+
+const { test: localTest } = Test.make({ providers: Cloudflare.providers(), dev: true });
+const noCloudAccess = Effect.die("Worker plan validation must not access Cloudflare");
+const { test: planTest } = Test.make({
+  providers: Provider.effect(
+    Cloudflare.Worker,
+    Effect.map(Cloudflare.Worker.Provider, (provider) => ({
+      ...provider,
+      // Exercise the live provider's plan validation without cloud adoption reads.
+      read: undefined,
+    })),
+  ).pipe(
+    Layer.provide(LiveWorkerProvider()),
+    Layer.provide([
+      Layer.succeed(CloudflareEnvironment, noCloudAccess),
+      Layer.succeed(Cloudflare.Credentials, noCloudAccess),
+      Layer.succeed(
+        HttpClient.HttpClient,
+        HttpClient.make(() => noCloudAccess),
+      ),
+    ]),
+  ),
+});
+
+const telemetryWorker = (date: string) =>
+  Cloudflare.Worker(
+    "TracedWorker",
+    { main: import.meta.url, compatibility: { date } },
+    Effect.succeed({}).pipe(Effect.provide(Cloudflare.Telemetry())),
+  );
 
 describe(
   "WorkerProvider",
@@ -143,6 +188,142 @@ describe(
         );
       });
     });
+
+    planTest.provider("live Worker planning validates the Telemetry date", (stack) =>
+      Effect.gen(function* () {
+        yield* stack.destroy();
+        const error = yield* stack.plan(telemetryWorker("2026-06-19")).pipe(Effect.flip);
+        expect(error).toBeInstanceOf(CloudflareTelemetryCompatibilityError);
+        expect(String(error)).toContain("Worker 'TracedWorker' is pinned to 2026-06-19");
+        expect(
+          (yield* stack.plan(telemetryWorker("2026-07-28"))).resources.TracedWorker.action,
+        ).toBe("create");
+        yield* stack.destroy();
+      }),
+    );
+
+    localTest.provider("dev Worker planning permits the older Telemetry date", (stack) =>
+      Effect.gen(function* () {
+        yield* stack.destroy();
+        expect(
+          (yield* stack.plan(telemetryWorker("2026-06-19"))).resources.TracedWorker.action,
+        ).toBe("create");
+        yield* stack.destroy();
+      }),
+    );
+
+    describe("named entrypoint upload metadata", () => {
+      const declared = {
+        PreviewRenderer: { kind: "entrypoint", shape: {}, services: Context.empty() },
+        "renderer-alias": { kind: "entrypoint", shape: {}, services: Context.empty() },
+      } as const;
+
+      test("includes Effect exports and applies configured cache settings", () => {
+        const exports = Effect.runSync(
+          workerEntrypointExports(
+            "preview",
+            {
+              PreviewRenderer: { cache: { enabled: false } },
+              default: { cache: { enabled: true } },
+            },
+            ["PreviewBrowserPool"],
+            declared,
+          ),
+        );
+        expect(exports).toEqual({
+          PreviewRenderer: { type: "worker", cache: { enabled: false } },
+          "renderer-alias": { type: "worker", cache: undefined },
+          default: { type: "worker", cache: { enabled: true } },
+        });
+      });
+
+      test("rejects an entrypoint name already used by a Durable Object", () => {
+        const result = Effect.runSync(
+          Effect.result(
+            workerEntrypointExports("preview", undefined, ["PreviewRenderer"], declared),
+          ),
+        );
+        expect(Result.isFailure(result) && result.failure._tag).toBe("InvalidWorkerEntrypoints");
+      });
+    });
+
+    localTest(
+      "native declarations plan bindings and SQLite metadata by the split class and binding names",
+      Effect.gen(function* () {
+        const stack = yield* Stack.make({
+          name: "NativeExportsMetadata",
+          providers: Cloudflare.providers(),
+          state: inMemoryState(),
+        })(
+          Cloudflare.Worker(
+            "NativeMetadata",
+            { main: import.meta.url },
+            Effect.gen(function* () {
+              yield* Cloudflare.NativeExport({
+                kind: "durableObject",
+                className: "DashboardAgent",
+                bindingName: "DASHBOARD_AGENT",
+                module: "./host-must-never-import-this.ts",
+                exportName: "Dashboard",
+              });
+              yield* Cloudflare.NativeExport({
+                kind: "entrypoint",
+                className: "DynamicWorkflowBinding",
+                module: "@cloudflare/dynamic-workflows",
+                exportName: "DynamicWorkflowBinding",
+              });
+              yield* Cloudflare.NativeExport({
+                kind: "workflow",
+                className: "AgentModuleWorkflow",
+                bindingName: "AGENT_MODULE_WORKFLOWS",
+                module: "./host-must-never-import-this.ts",
+                exportName: "Workflow",
+                workflowName: "existing-workflow",
+              });
+              return {};
+            }),
+          ),
+        ).pipe(Effect.provideService(Stage, "test"));
+        const bindings = Object.values(stack.bindings).flat();
+        const durableObjects = getDurableObjectBindings(bindings, "native-test");
+        expect(durableObjects).toMatchObject([
+          {
+            logicalId: "DASHBOARD_AGENT",
+            bindingName: "DASHBOARD_AGENT",
+            className: "DashboardAgent",
+          },
+        ]);
+        expect(getDurableObjectTagMap(encodeDurableObjectTags(durableObjects))).toEqual({
+          DASHBOARD_AGENT: "DashboardAgent",
+        });
+        expect(bindings.flatMap((binding) => binding.data.bindings ?? [])).toContainEqual({
+          type: "workflow",
+          name: "AGENT_MODULE_WORKFLOWS",
+          className: "AgentModuleWorkflow",
+          workflowName: "existing-workflow",
+        });
+        const hostedClasses = durableObjects.map((binding) => binding.className);
+        const doExports = buildDurableObjectExports({
+          scriptName: "native-test",
+          observedNamespaces: [],
+          hostedClasses,
+          renamedClasses: [],
+          deletedClasses: [],
+          transferredClasses: [],
+        });
+        expect(doExports).toEqual({
+          DashboardAgent: { type: "durable-object", storage: "sqlite" },
+        });
+        const named = yield* workerEntrypointExports(
+          "native-test",
+          undefined,
+          hostedClasses,
+          stack.output.Props.exports,
+        );
+        expect(named).toEqual({ DynamicWorkflowBinding: { type: "worker", cache: undefined } });
+      }),
+      { tags: ["unit", "local", "provider:cloudflare", "provider:cloudflare:worker"] },
+    );
 
     describe("normalizeStateDomains", () => {
       // Worker state has gone through three generations: <= beta.44 stored each

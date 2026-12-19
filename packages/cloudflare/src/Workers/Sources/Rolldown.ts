@@ -2,6 +2,8 @@ import { stripVTControlCharacters } from "node:util";
 import type { AdditionalModuleRule } from "@alchemy.run/cloudflare-runtime/rolldown/options";
 import * as Artifacts from "alchemy/Artifacts";
 import * as Bundle from "alchemy/Bundle/Bundle";
+import { initialCwd } from "alchemy/Util/Node";
+import { sha256Object } from "alchemy/Util/sha256";
 import * as Shared from "alchemy/Workers/Workerd/Bundle";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -15,19 +17,18 @@ import type { WorkerProps } from "../Worker.ts";
 import { isEntrypointExport } from "../WorkerEntrypoint.ts";
 import type { WorkerExport } from "../WorkerRuntimeContext.ts";
 import type { ModuleRule } from "./Prebuilt.ts";
-import { bundleSource } from "./shared.ts";
+import { bundleSource, entryWrapperForHash } from "./shared.ts";
 
 export type { WorkerBuildOptions } from "alchemy/Workers/Workerd/Bundle";
 
 export interface WorkerBundleOptions extends Omit<Shared.WorkerBundleOptions, "entry"> {
   entry:
+    | SourceContext["entry"]
     | {
-        kind: "external";
-      }
-    | {
-        kind: "effect";
-        exports: Record<string, WorkerExport>;
-        prewarm?: boolean | undefined;
+        kind: "vitest";
+        exports: readonly EffectEntryExport[];
+        entryWrapper?: string;
+        root?: string;
       };
   rules?: readonly ModuleRule[] | undefined;
 }
@@ -40,10 +41,13 @@ export interface WorkerBundleOptions extends Omit<Shared.WorkerBundleOptions, "e
  */
 export const workerBundleOptions = (options: {
   id: string;
-  props: Pick<WorkerProps, "main" | "isExternal" | "exports" | "build" | "rules" | "prewarm">;
+  props: Pick<
+    WorkerProps,
+    "main" | "isExternal" | "exports" | "build" | "rules" | "entryWrapper" | "prewarm"
+  >;
   compatibility: WorkerBundleOptions["compatibility"];
   stack: WorkerBundleOptions["stack"];
-}): WorkerBundleOptions => ({
+}): Omit<WorkerBundleOptions, "entry"> & Pick<SourceContext, "entry"> => ({
   id: options.id,
   main: options.props.main!,
   compatibility: options.compatibility,
@@ -53,6 +57,7 @@ export const workerBundleOptions = (options: {
         kind: "effect",
         exports: options.props.exports ?? {},
         prewarm: options.props.prewarm,
+        entryWrapper: options.props.entryWrapper,
       },
   stack: options.stack,
   extraOptions: options.props.build,
@@ -171,6 +176,11 @@ const withRulesHint = (error: Bundle.BundleError): Bundle.BundleError => {
 const TEXT_EXTENSIONS =
   /^\.(md|markdown|mdx|csv|tsv|ya?ml|toml|ini|xml|svg|graphql|gql|glsl|wgsl|vert|frag|prompt)$/;
 
+const resolveModuleSpecifier = (specifier: string, cwd: string) =>
+  specifier.startsWith("./") || specifier.startsWith("../")
+    ? path.resolve(cwd, specifier)
+    : specifier;
+
 export const WorkerBundle = Shared.makeWorkerBundle<WorkerBundleOptions, AdditionalModuleRule>({
   // Loaded lazily so importing the Cloudflare provider (or the CLI, whose
   // command tree reaches this module) never loads rolldown's native
@@ -178,49 +188,141 @@ export const WorkerBundle = Shared.makeWorkerBundle<WorkerBundleOptions, Additio
   loadCompatPlugins: () =>
     import("@alchemy.run/cloudflare-runtime/rolldown").then((module) => module.default),
   virtualEntry: (options) =>
-    options.entry.kind === "effect"
+    options.entry.kind === "vitest"
       ? makeEffectVirtualEntry(options.entry.exports, options.stack, {
-          prewarm: options.entry.prewarm,
+          vitest: true,
+          entryWrapper: options.entry.entryWrapper,
+          root: options.entry.root,
         })
-      : undefined,
+      : options.entry.kind === "effect"
+        ? makeEffectVirtualEntry(describeEffectExports(options.entry.exports), options.stack, {
+            entryWrapper: options.entry.entryWrapper,
+            prewarm: options.entry.prewarm,
+          })
+        : undefined,
   moduleRules: (options, main) =>
     realGlobs(options.rules).pipe(Effect.map((rules) => toModuleRules(main, rules))),
   mapError: withRulesHint,
 });
 
+const reservedClassNames = new Set(
+  (
+    "arguments await break case catch class const continue debugger default delete do else enum eval " +
+    "export extends false finally for function if implements import in instanceof interface let " +
+    "new null package private protected public return static super switch this throw true try " +
+    "typeof var void while with yield " +
+    "Effect env DurableObject WorkerEntrypoint WorkflowEntrypoint makeDurableObjectBridge " +
+    "makeWorkerBridge makeWorkflowBridge withSqlMigrations makeEntrypointLayer entrypoint framework load " +
+    "entryWrapperModule wrap meta withRpcProxy withRpcPrototype makeEntrypointBridge EntrypointBridge DurableObjectBridge WorkflowBridgeFn " +
+    "Object Reflect Symbol Proxy TypeError"
+  ).split(" "),
+);
+
 /**
  * Export a bridge class under `name`. A name that isn't an identifier, like
  * `Billing.Account`, is exported by alias.
  */
-const exportClass = (name: string, base: string, local: string) =>
-  /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name)
+const exportClass = (name: string, base: string, local: string, vitest = false) => {
+  const identifier =
+    /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name) &&
+    !reservedClassNames.has(name) &&
+    !/^(WorkerEntrypoint|DurableObject|Workflow)Class\d+$/.test(name);
+  if (vitest) {
+    return identifier
+      ? `export const ${name} = withRpcPrototype(${base});`
+      : `const ${local} = withRpcPrototype(${base});\nexport { ${local} as ${JSON.stringify(name)} };`;
+  }
+  return identifier
     ? `export class ${name} extends ${base} {}`
     : `const ${local} = class extends ${base} {};\nexport { ${local} as ${JSON.stringify(name)} };`;
+};
+
+// The pool checks the exported prototype before forwarding an RPC call.
+// Construct the unmodified bridge so its instance proxy still dispatches it.
+const vitestRpcPrototype = `const withRpcPrototype = (Bridge) => {
+  class Wrapped extends Bridge {
+    constructor(...args) { return new Bridge(...args); }
+  }
+  Object.setPrototypeOf(Wrapped.prototype, new Proxy(Bridge.prototype, {
+    has(target, key) {
+      return Reflect.has(target, key) || (typeof key === "string" && key !== "then");
+    },
+    get(target, key, receiver) {
+      return !Reflect.has(target, key) && receiver instanceof Bridge
+        ? Reflect.get(receiver, key)
+        : Reflect.get(target, key, receiver);
+    },
+  }));
+  return Wrapped;
+};
+
+`;
+
+/** The code generator needs names and migration data, not runtime closures. */
+export type EffectEntryExport = { readonly name: string } & (
+  | { readonly kind: "durableObject" | "entrypoint" | "workflow" }
+  | { readonly kind: "sqlMigrations"; readonly snapshot: SqlMigrationSnapshot }
+  | Extract<WorkerExport, { kind: "native" }>
+);
+
+export const describeEffectExports = (
+  exports: Record<string, WorkerExport>,
+): EffectEntryExport[] => {
+  const description: EffectEntryExport[] = [];
+  for (const [name, entry] of Object.entries(exports)) {
+    if (isEntrypointExport(entry) || isDurableObjectExport(entry) || isWorkflowExport(entry)) {
+      description.push({ name, kind: entry.kind });
+    } else if (entry.kind === "native") {
+      description.push({ ...entry, name });
+    } else if (entry.kind === "sqlMigrations") {
+      description.push({ name, kind: entry.kind, snapshot: entry.snapshot });
+    }
+  }
+  return description;
+};
 
 export const makeEffectVirtualEntry = (
-  exports: Record<string, WorkerExport>,
+  exports: readonly EffectEntryExport[],
   stack: { name: string; stage: string },
-  options: { prewarm?: boolean | undefined } = {},
+  options?: { prewarm?: boolean | undefined; entryWrapper?: string; root?: string } & (
+    | { framework: string | undefined }
+    | { vitest: true }
+    | { framework?: never; vitest?: never }
+  ),
 ) => {
+  const vite = options && "framework" in options ? options : undefined;
+  const vitest = options !== undefined && "vitest" in options;
   const doClasses: string[] = [];
-  const wfClasses: string[] = [];
   const entrypoints: string[] = [];
+  const wfClasses: string[] = [];
+  const nativeClasses: string[] = [];
+  const root = options?.root ?? initialCwd;
   const migrations: Record<string, SqlMigrationSnapshot> = {};
-  for (const [className, entry] of Object.entries(exports)) {
-    if (isDurableObjectExport(entry)) {
-      doClasses.push(className);
-    } else if (isWorkflowExport(entry)) {
-      wfClasses.push(className);
-    } else if (isEntrypointExport(entry)) {
-      entrypoints.push(className);
+  for (const entry of exports) {
+    if (entry.kind === "durableObject") {
+      doClasses.push(entry.name);
+    } else if (entry.kind === "entrypoint") {
+      entrypoints.push(entry.name);
+    } else if (entry.kind === "workflow") {
+      wfClasses.push(entry.name);
     } else if (entry.kind === "sqlMigrations") {
-      migrations[className] = entry.snapshot;
+      migrations[entry.name] = entry.snapshot;
+    } else if (entry.kind === "native") {
+      nativeClasses.push(
+        `export { ${JSON.stringify(entry.exportName)} as ${JSON.stringify(entry.name)} } from ${JSON.stringify(resolveModuleSpecifier(entry.module, root))};`,
+      );
     }
   }
   const hasMigrations = Object.keys(migrations).length > 0;
   const hasDoClasses = doClasses.length > 0;
   const hasWfClasses = wfClasses.length > 0;
   const hasEntrypoints = entrypoints.length > 0;
+  const entryWrapper =
+    options?.entryWrapper === undefined || vite !== undefined
+      ? options?.entryWrapper
+      : resolveModuleSpecifier(options.entryWrapper, root);
+  const bridge = "makeWorkerBridge(WorkerEntrypoint, meta)";
+  const worker = entryWrapper === undefined ? bridge : `wrap(${bridge})`;
   return (importPath: string) => `
 import * as Effect from "effect/Effect";
 
@@ -228,25 +330,76 @@ import { env, DurableObject, WorkerEntrypoint${hasWfClasses ? ", WorkflowEntrypo
 import { makeDurableObjectBridge, ${hasEntrypoints ? "makeEntrypointBridge, " : ""}makeWorkerBridge${hasWfClasses ? ", makeWorkflowBridge" : ""}${hasMigrations ? ", withSqlMigrations" : ""} } from "@alchemy.run/cloudflare/Bridge";
 import { makeEntrypointLayer } from "alchemy/Runtime";
 
-import entrypoint from ${JSON.stringify(importPath)};
+import entrypoint from ${JSON.stringify(importPath)};${
+    entryWrapper === undefined
+      ? ""
+      : `
+import * as entryWrapperModule from ${JSON.stringify(entryWrapper)};
 
-const meta = {
+const wrap = (bridge) => {
+  const wrapper = Reflect.get(entryWrapperModule, "default");
+  if (typeof wrapper !== "function") {
+    throw new TypeError("entryWrapper must default-export a function");
+  }
+  const wrapped = wrapper(bridge);
+  if (typeof wrapped !== "function") {
+    throw new TypeError("entryWrapper must return a WorkerEntrypoint class");
+  }
+  return wrapped;
+};
+`
+  }${
+    vite?.framework === undefined
+      ? ""
+      : `
+let framework;
+const load = () => framework ??= import(${JSON.stringify(vite.framework)})
+  .then((module) => module.default ?? module)
+  .catch((error) => {
+    framework = undefined;
+    throw error;
+  });
+`
+  }
+const meta = {${
+    vite === undefined
+      ? ""
+      : `
+  framework: ${vite.framework === undefined ? "() => ({})" : "load"},`
+  }
   entrypoint: ${hasMigrations ? `withSqlMigrations(entrypoint, ${JSON.stringify(migrations)})` : "entrypoint"},
   stack: {
     name: ${JSON.stringify(stack.name)},
     stage: ${JSON.stringify(stack.stage)},
-  },${options.prewarm ? "\n  prewarm: true," : ""}
+  },${options?.prewarm ? "\n  prewarm: true," : ""}
 };
 
-export default makeWorkerBridge(WorkerEntrypoint, meta);
+${
+  vite === undefined
+    ? ""
+    : `const withRpcProxy = (bridge) =>
+  Object.defineProperty(bridge, Symbol.for("alchemy.workerd.rpcProxy"), { value: true });
 
-// export class proxy stubs for Durable Objects, Workflows and named entrypoints
+`
+}${vitest ? vitestRpcPrototype : ""}export default ${
+    vitest ? `withRpcPrototype(${worker})` : vite === undefined ? worker : `withRpcProxy(${worker})`
+  };
+
+// Export hosted classes. Native exports keep their original prototypes.
 ${[
+  ...nativeClasses,
   ...(hasDoClasses
     ? [
         "const DurableObjectBridge = makeDurableObjectBridge(DurableObject, meta);",
         ...doClasses.map((id, i) =>
-          exportClass(id, `DurableObjectBridge(${JSON.stringify(id)})`, `DurableObjectClass${i}`),
+          exportClass(
+            id,
+            vite === undefined
+              ? `DurableObjectBridge(${JSON.stringify(id)})`
+              : `withRpcProxy(DurableObjectBridge(${JSON.stringify(id)}))`,
+            `DurableObjectClass${i}`,
+            vitest,
+          ),
         ),
       ]
     : []),
@@ -262,7 +415,14 @@ ${[
     ? [
         "const EntrypointBridge = makeEntrypointBridge(WorkerEntrypoint, meta);",
         ...entrypoints.map((id, i) =>
-          exportClass(id, `EntrypointBridge(${JSON.stringify(id)})`, `EntrypointClass${i}`),
+          exportClass(
+            id,
+            vite === undefined
+              ? `EntrypointBridge(${JSON.stringify(id)})`
+              : `withRpcProxy(EntrypointBridge(${JSON.stringify(id)}))`,
+            `WorkerEntrypointClass${i}`,
+            vitest,
+          ),
         ),
       ]
     : []),
@@ -293,6 +453,10 @@ export const makeRolldownSource = (options: {
     rules: options.rules,
   });
   return bundleSource({
+    hashInput: (ctx) =>
+      ctx.entry.kind === "effect" && ctx.entry.entryWrapper !== undefined
+        ? sha256Object([entryWrapperForHash(ctx.entry.entryWrapper, initialCwd)])
+        : Effect.undefined,
     build: (ctx) =>
       Effect.gen(function* () {
         const bundler = yield* WorkerBundle;

@@ -17,6 +17,7 @@ import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import type { WorkflowExport } from "../Workflows/Workflow.ts";
 import type { DurableObjectExport } from "./DurableObject.ts";
+import type { NativeClassExport } from "./NativeExport.ts";
 import type { SqlMigrationsExport } from "./SqlMigrationsRuntime.ts";
 import { WebhookHostLive } from "./WebhookHost.ts";
 import type { EntrypointExport } from "./WorkerEntrypoint.ts";
@@ -28,6 +29,7 @@ export type WorkerExport =
   | DurableObjectExport
   | WorkflowExport
   | EntrypointExport
+  | NativeClassExport
   | SqlMigrationsExport;
 
 export const makeWorkerRuntimeContext = (id: string): WorkerRuntimeContext =>

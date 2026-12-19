@@ -2,9 +2,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { nonPrefixedNodeModules } from "@cloudflare/unenv-preset";
 import type * as vite from "vite";
+import { PRERENDER_ENVIRONMENT } from "../../vite/prerender.ts";
 import { createPlugin } from "../factory.ts";
 import { parseViteEnvironments, type BasePluginOptions } from "../options.ts";
-import { hasNodejsCompat } from "../utils.ts";
+import { hasNodejsCompat, loadVite } from "../utils.ts";
 import { workerEntryId } from "./virtual-modules.ts";
 
 const DEFAULT_RESOLVE_CONDITION_NAMES = ["workerd", "worker", "module", "browser"];
@@ -139,9 +140,19 @@ export const optionsPlugin = createPlugin<"options", OptionsApi>("options", (plu
         }
       },
       async config(userConfig) {
-        const vite = await import("vite");
+        const vite = await loadVite();
         const isRolldown = "rolldownVersion" in this.meta;
         const environmentNames = parseViteEnvironments(pluginOptions);
+        if (
+          pluginOptions.prerenderWorker &&
+          (environmentNames.includes(PRERENDER_ENVIRONMENT) ||
+            userConfig.environments?.[PRERENDER_ENVIRONMENT] ||
+            pluginOptions.skipEnvironments?.includes(PRERENDER_ENVIRONMENT))
+        ) {
+          throw new Error(
+            `The "${PRERENDER_ENVIRONMENT}" environment is reserved for the prerender Worker`,
+          );
+        }
         const root = path.resolve(userConfig.root ?? ".");
         input = resolveInputPaths(
           // `main` builds as `index`, `@cloudflare/vite-plugin`'s entry chunk
@@ -156,10 +167,6 @@ export const optionsPlugin = createPlugin<"options", OptionsApi>("options", (plu
               ),
           root,
         );
-        const rollupOptions: vite.Rollup.RollupOptions = {
-          input: wrapInput(input),
-          preserveEntrySignatures: "strict",
-        };
         const define = getDefine(
           pluginOptions,
           // oxlint-disable-next-line node/no-process-env -- runs in Vite's config hook, outside Effect, and mirrors Vite's own NODE_ENV handling
@@ -169,13 +176,21 @@ export const optionsPlugin = createPlugin<"options", OptionsApi>("options", (plu
         const makeEnvironment = ({
           name,
           isEntry,
+          main = pluginOptions.main,
+          entryInput = input,
         }: {
           name: string;
           isEntry: boolean;
+          main?: string;
+          entryInput?: Record<string, string>;
         }): vite.EnvironmentOptions => {
           const entries = isEntry
-            ? (pluginOptions.main ?? defaultEnvironmentEntries(name, userConfig))
+            ? (main ?? defaultEnvironmentEntries(name, userConfig))
             : (defaultEnvironmentEntries(name, userConfig) ?? pluginOptions.main);
+          const rollupOptions: vite.Rollup.RollupOptions = {
+            input: wrapInput(entryInput),
+            preserveEntrySignatures: "strict",
+          };
           return {
             // Bake `process.env.NODE_ENV` (and friends) into the worker build.
             // workerd has no value for it at runtime, so without this libraries
@@ -316,6 +331,19 @@ export const optionsPlugin = createPlugin<"options", OptionsApi>("options", (plu
                     makeEnvironment({ name, isEntry: index === 0 }),
                   ]),
                 ),
+                ...(pluginOptions.prerenderWorker
+                  ? {
+                      [PRERENDER_ENVIRONMENT]: makeEnvironment({
+                        name: PRERENDER_ENVIRONMENT,
+                        isEntry: true,
+                        main: pluginOptions.prerenderWorker.main,
+                        entryInput: resolveInputPaths(
+                          normalizeInput(pluginOptions.prerenderWorker.main),
+                          root,
+                        ),
+                      }),
+                    }
+                  : {}),
               },
         };
       },

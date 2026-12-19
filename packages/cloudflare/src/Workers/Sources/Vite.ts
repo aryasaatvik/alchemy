@@ -2,7 +2,10 @@ import { createRequire } from "node:module";
 import nodePath from "node:path";
 import { pathToFileURL } from "node:url";
 import { viteSupportsPortZero } from "@alchemy.run/cloudflare-runtime/core/internal/Port";
-import cloudflare, { type CloudflareVitePluginOptions } from "@alchemy.run/cloudflare-runtime/vite";
+import cloudflare, {
+  PRERENDER_ENVIRONMENT,
+  type CloudflareVitePluginOptions,
+} from "@alchemy.run/cloudflare-runtime/vite";
 import { viteBuildOutputPlugin, type ViteBuildOutput } from "alchemy/Bundle/Vite";
 import { hashDirectory, type MemoOptions } from "alchemy/Command/Memo";
 import { findAvailablePort, initialCwd } from "alchemy/Util/Node";
@@ -14,21 +17,20 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import type * as vite from "vite";
+import { activateVitePluginOptions } from "../../VitePlugin/ActiveOptions.ts";
 import { readAssets } from "../Assets.ts";
 import { resolveBuildEnv } from "../BuildEnv.ts";
-import type { SourceDevHandle, SourceProvider } from "../Source.ts";
+import type { SourceContext, SourceDevHandle, SourceProvider } from "../Source.ts";
 import { runViteBuildChild } from "../ViteChild.ts";
 import { resolveViteMain } from "../ViteMain.ts";
 import type { ViteOptions } from "../Worker.ts";
-
-/**
- * This module statically imports `@alchemy.run/cloudflare-runtime/vite`
- * (~0.5s to load), which is only needed for vite-based workers. Importers
- * MUST load it lazily (`Effect.promise(() => import("./Sources/Vite.ts"))`
- * from the dispatch in `Source.ts`, or the legacy vite arms in the
- * Worker providers) so the module cost is only paid when a vite worker
- * is actually built, hashed, or served.
- */
+import { entryWrapperForHash } from "./shared.ts";
+import {
+  describeViteEffectEntry,
+  VITE_EFFECT_ENTRY,
+  viteEffectEntryPlugin,
+  type ViteEffectEntry,
+} from "./ViteEffectEntry.ts";
 
 /**
  * Route Vite's logger into log records through the services of the Effect
@@ -87,13 +89,10 @@ const makeViteLogger = (context: Context.Context<never>): vite.Logger => {
  * evaluates the user's alchemy.run.ts — an env variable set there never
  * reaches the config).
  *
- * Contract: the value is `"1"` while the process is Alchemy-orchestrated;
- * absence means not injected. It is deliberately never unset — Vite
- * re-evaluates the app config on dev-server restarts long after
- * `viteDev` returned, and concurrent `viteBuild`s in one process would
- * race a save/restore. A process that ran an Alchemy build never also
- * runs a standalone (non-Alchemy) Vite build, so the flag staying set is
- * correct for the process lifetime.
+ * Dev keeps the marker for subsequent server restarts. The build child sets
+ * it while resolving the injected config and clears it before running build
+ * hooks. A nested preview reloads the app's config without the injected
+ * plugin, so it can use `vitePlugin()` with the active build options.
  */
 const ALCHEMY_CLOUDFLARE_VITE_INJECTED = "ALCHEMY_CLOUDFLARE_VITE_INJECTED";
 
@@ -103,6 +102,7 @@ export const viteDev = (
   pluginOptions: CloudflareVitePluginOptions,
   serverOptions: vite.ServerOptions,
   mode?: string,
+  effectEntry?: ViteEffectEntry,
 ) =>
   Effect.gen(function* () {
     yield* Effect.sync(() => {
@@ -128,11 +128,20 @@ export const viteDev = (
     return yield* Effect.acquireRelease(
       Effect.flatMap(Effect.context<never>(), (context) =>
         Effect.promise(async () => {
+          const options =
+            effectEntry === undefined
+              ? pluginOptions
+              : { ...pluginOptions, main: VITE_EFFECT_ENTRY };
           const devServer = await vite.createServer({
             root: rootDir,
             mode,
             define: getDefine(env),
-            plugins: [cloudflare(pluginOptions)],
+            plugins: [
+              ...(effectEntry
+                ? [viteEffectEntryPlugin(effectEntry, options.viteEnvironments)]
+                : []),
+              cloudflare(options),
+            ],
             server,
             customLogger: makeViteLogger(context),
           });
@@ -164,6 +173,7 @@ export const viteBuild = (
   pluginOptions: CloudflareVitePluginOptions,
   fqn: string,
   mode?: string,
+  effectEntry?: ViteEffectEntry,
 ) =>
   Effect.gen(function* () {
     const logResourceOutput = makeResourceLogger(fqn);
@@ -176,6 +186,8 @@ export const viteBuild = (
         // `getDefine`); the rest may hold non-serializable values.
         env: Object.fromEntries(Object.entries(env).filter(([key]) => key.startsWith("VITE_"))),
         main: pluginOptions.main,
+        ...(effectEntry && { effectEntry }),
+        prerenderWorker: pluginOptions.prerenderWorker,
         compatibilityDate: pluginOptions.compatibilityDate,
         compatibilityFlags: pluginOptions.compatibilityFlags,
         viteEnvironments: pluginOptions.viteEnvironments,
@@ -202,37 +214,62 @@ export const viteBuildInProcess = (
   env: Record<string, unknown>,
   pluginOptions: CloudflareVitePluginOptions,
   mode?: string,
+  effectEntry?: ViteEffectEntry,
 ) =>
   Effect.gen(function* () {
     const outputPlugin = yield* viteBuildOutputPlugin({
       entryEnvironment: pluginOptions.viteEnvironments?.entry ?? "ssr",
+      excludeEnvironments: [PRERENDER_ENVIRONMENT],
     });
     const context = yield* Effect.context<never>();
     yield* Effect.promise(async () => {
-      // oxlint-disable-next-line node/no-process-env, effecttsgo/process-env-in-effect -- sets a flag the Vite plugin reads inside Vite, which runs no Effect
-      process.env[ALCHEMY_CLOUDFLARE_VITE_INJECTED] = "1";
       const vite = await loadVite(rootDir);
-      const builder = await vite.createBuilder(
-        {
-          root: rootDir,
-          mode,
-          define: getDefine(env),
-          plugins: [cloudflare(pluginOptions), outputPlugin.plugin],
-          customLogger: makeViteLogger(context),
-          // Disables the NATIVE rolldown progress reporter ("transforming…",
-          // "rendering chunks…", "computing gzip size…"): it prints from
-          // Rust straight to fd 1 and cannot be intercepted from JS — vite
-          // only enables it when logLevel >= info. Info-level build
-          // summaries are suppressed with it; warnings and errors still
-          // reach the customLogger above.
-          logLevel: "warn",
-        },
-        // This is the `useLegacyBuilder` option. The Vite CLI implementation uses `null` here.
-        // Originally we used `undefined` here, but this caused the static site build to fail.
-        // https://github.com/vitejs/vite/blob/a07a4bd052ac75f916391c999c408ad5f2867e61/packages/vite/src/node/cli.ts#L367
-        null,
-      );
-      await builder.buildApp();
+      const options =
+        effectEntry === undefined ? pluginOptions : { ...pluginOptions, main: VITE_EFFECT_ENTRY };
+      const deactivate = activateVitePluginOptions(options);
+      // oxlint-disable-next-line node/no-process-env -- Vite reads this process marker outside Effect while resolving config.
+      const viteEnv = process.env;
+      const previous = viteEnv[ALCHEMY_CLOUDFLARE_VITE_INJECTED];
+      try {
+        let builder: vite.ViteBuilder;
+        viteEnv[ALCHEMY_CLOUDFLARE_VITE_INJECTED] = "1";
+        try {
+          builder = await vite.createBuilder(
+            {
+              root: rootDir,
+              mode,
+              define: getDefine(env),
+              plugins: [
+                ...(effectEntry
+                  ? [viteEffectEntryPlugin(effectEntry, options.viteEnvironments)]
+                  : []),
+                cloudflare(options),
+                outputPlugin.plugin,
+              ],
+              customLogger: makeViteLogger(context),
+              // Disables the NATIVE rolldown progress reporter ("transforming…",
+              // "rendering chunks…", "computing gzip size…"): it prints from
+              // Rust straight to fd 1 and cannot be intercepted from JS — vite
+              // only enables it when logLevel >= info. Info-level build
+              // summaries are suppressed with it; warnings and errors still
+              // reach the customLogger above.
+              logLevel: "warn",
+            },
+            // This is the `useLegacyBuilder` option. The Vite CLI implementation uses `null` here.
+            // Originally we used `undefined` here, but this caused the static site build to fail.
+            // https://github.com/vitejs/vite/blob/a07a4bd052ac75f916391c999c408ad5f2867e61/packages/vite/src/node/cli.ts#L367
+            null,
+          );
+        } finally {
+          delete viteEnv[ALCHEMY_CLOUDFLARE_VITE_INJECTED];
+        }
+        await builder.buildApp();
+      } finally {
+        deactivate();
+        if (previous !== undefined) {
+          viteEnv[ALCHEMY_CLOUDFLARE_VITE_INJECTED] = previous;
+        }
+      }
     });
     return yield* outputPlugin.output;
   });
@@ -347,111 +384,135 @@ const hashViteSourceInput = Effect.fn(function* <E, R>(
  * imports it, so its ~0.5s module cost is only paid for vite-based
  * workers.
  */
-export const makeViteSource = (vite: ViteOptions): SourceProvider => ({
-  ownsAssets: true,
-  build: Effect.fn(function* (ctx) {
-    const path = yield* Path.Path;
-    const env = yield* resolveBuildEnv(ctx.env, ctx.selfUrl);
-    const { clientDirectory, base, serverBundle, externalWorkspaces } = yield* viteBuild(
-      vite.rootDir,
-      env,
-      {
-        // A relative `vite.main` is documented to resolve from the Vite
-        // root. The rolldown plugin resolves the worker entry with no
-        // importer (i.e. against `process.cwd()`), which breaks when the
-        // deploy runs from a different directory (e.g. a monorepo infra
-        // package) — absolutize before handing it over (#796).
-        // A package export or virtual module (`vike:server`) goes to Vite
-        // as is.
-        main: vite.main
-          ? yield* resolveViteMain(path.resolve(initialCwd, vite.rootDir ?? "."), vite.main)
-          : undefined,
-        compatibilityDate: ctx.compatibility.date,
-        compatibilityFlags: ctx.compatibility.flags,
-        viteEnvironments: vite.viteEnvironments,
-      },
-      ctx.fqn,
-      vite.mode,
-    );
-    const declaredAssets = ctx.assets && typeof ctx.assets !== "string" ? ctx.assets : undefined;
-    const [assets, bundle, input] = yield* Effect.all(
-      [
-        clientDirectory
-          ? readAssets({
-              ...declaredAssets,
-              // `clientDirectory` from the build child is absolute; the
-              // rootDir only matters as a legacy fallback.
-              directory: path.resolve(initialCwd, vite.rootDir ?? ".", clientDirectory),
-              // The resolved Vite `base` is what rewrote the URLs in the
-              // emitted HTML, so it is the only prefix the manifest can
-              // agree with.
-              base,
-            })
-          : Effect.undefined,
-        serverBundle,
-        hashViteSourceInput(vite, externalWorkspaces),
-      ],
-      { concurrency: "unbounded" },
-    );
-    if (!assets && !bundle) {
-      return yield* Effect.die(new Error("Vite build produced neither assets nor server output"));
-    }
-    return {
-      bundle,
-      assets,
-      hash: {
-        bundle: bundle?.hash,
-        assets: assets?.hash,
-        input: input.hash,
-        additionalWorkspaces: input.workspaces,
-      },
-    };
-  }),
-  hash: Effect.fn(function* (_ctx, previous) {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const root = path.resolve(initialCwd, vite.rootDir ?? ".");
-    // A workspace the previous build recorded can be gone by now: its
-    // package was deleted, or `rootDir` moved and the stored relative
-    // path resolves nowhere (#2606). Leave it out, as the next build
-    // would. The input hash then differs from state, so the Worker
-    // rebuilds and records a fresh workspace set.
-    const previousWorkspaces = yield* Effect.filter(
-      previous?.additionalWorkspaces ?? [],
-      (cwd) => fs.exists(path.resolve(root, cwd)),
-      { concurrency: "unbounded" },
-    );
-    const { hash, workspaces } = yield* hashViteSourceInput(
-      vite,
-      Effect.succeed(previousWorkspaces),
-    );
-    return { input: hash, additionalWorkspaces: workspaces };
-  }),
-  dev: Effect.fn(function* (ctx) {
-    const devServer = yield* viteDev(
-      vite.rootDir,
-      ctx.env ?? {},
-      {
-        main: vite.main,
-        compatibilityDate: ctx.compatibility.date,
-        compatibilityFlags: ctx.compatibility.flags,
-        viteEnvironments: vite.viteEnvironments,
-        worker: {
-          name: ctx.workerName,
-          bindings: ctx.worker.bindings,
-          durableObjectNamespaces: ctx.worker.durableObjectNamespaces,
-          hyperdrives: ctx.worker.hyperdrives,
-          queueConsumers: yield* ctx.worker.queueConsumers,
-          assets: ctx.worker.assets,
+export const makeViteSource = (vite: ViteOptions, main?: string | null): SourceProvider => {
+  const describeEntry = (ctx: SourceContext) =>
+    describeViteEffectEntry(main, ctx.entry, ctx.stack, vite.serverEntry, vite.entryWrapper);
+  const hashInput = (ctx: SourceContext, root: string, input: string) => {
+    const entry = describeEntry(ctx);
+    return entry === undefined
+      ? Effect.succeed(input)
+      : sha256Object([
+          input,
+          {
+            ...entry,
+            mainPath: nodePath.relative(root, entry.mainPath),
+            entryWrapper: entryWrapperForHash(entry.entryWrapper, root),
+          },
+        ]);
+  };
+  return {
+    ownsAssets: true,
+    build: Effect.fn(function* (ctx) {
+      const path = yield* Path.Path;
+      const env = yield* resolveBuildEnv(ctx.env, ctx.selfUrl);
+      const root = path.resolve(initialCwd, vite.rootDir ?? ".");
+      const { clientDirectory, base, serverBundle, externalWorkspaces } = yield* viteBuild(
+        vite.rootDir,
+        env,
+        {
+          // A relative `vite.main` is documented to resolve from the Vite
+          // root. The rolldown plugin resolves the worker entry with no
+          // importer (i.e. against `process.cwd()`), which breaks when the
+          // deploy runs from a different directory (e.g. a monorepo infra
+          // package) — absolutize before handing it over (#796).
+          // A package export or virtual module (`vike:server`) goes to Vite
+          // as is.
+          main: vite.main ? yield* resolveViteMain(root, vite.main) : undefined,
+          prerenderWorker: vite.prerenderWorker
+            ? {
+                ...vite.prerenderWorker,
+                main: yield* resolveViteMain(root, vite.prerenderWorker.main),
+              }
+            : undefined,
+          compatibilityDate: ctx.compatibility.date,
+          compatibilityFlags: ctx.compatibility.flags,
+          viteEnvironments: vite.viteEnvironments,
         },
-        context: ctx.runtimeContext,
-      },
-      { port: 0 },
-      vite.mode,
-    );
-    return {
-      mode: "server",
-      url: new URL(devServer.resolvedUrls!.local[0]),
-    } satisfies SourceDevHandle;
-  }),
-});
+        ctx.fqn,
+        vite.mode,
+        describeEntry(ctx),
+      );
+      const declaredAssets = ctx.assets && typeof ctx.assets !== "string" ? ctx.assets : undefined;
+      const [assets, bundle, input] = yield* Effect.all(
+        [
+          clientDirectory
+            ? readAssets({
+                ...declaredAssets,
+                // `clientDirectory` from the build child is absolute; the
+                // rootDir only matters as a legacy fallback.
+                directory: path.resolve(initialCwd, vite.rootDir ?? ".", clientDirectory),
+                // The resolved Vite `base` is what rewrote the URLs in the
+                // emitted HTML, so it is the only prefix the manifest can
+                // agree with.
+                base,
+              })
+            : Effect.undefined,
+          serverBundle,
+          hashViteSourceInput(vite, externalWorkspaces),
+        ],
+        { concurrency: "unbounded" },
+      );
+      if (!assets && !bundle) {
+        return yield* Effect.die(new Error("Vite build produced neither assets nor server output"));
+      }
+      return {
+        bundle,
+        assets,
+        hash: {
+          bundle: bundle?.hash,
+          assets: assets?.hash,
+          input: yield* hashInput(ctx, root, input.hash),
+          additionalWorkspaces: input.workspaces,
+        },
+      };
+    }),
+    hash: Effect.fn(function* (ctx, previous) {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = path.resolve(initialCwd, vite.rootDir ?? ".");
+      // A workspace the previous build recorded can be gone by now: its
+      // package was deleted, or `rootDir` moved and the stored relative
+      // path resolves nowhere (#2606). Leave it out, as the next build
+      // would. The input hash then differs from state, so the Worker
+      // rebuilds and records a fresh workspace set.
+      const previousWorkspaces = yield* Effect.filter(
+        previous?.additionalWorkspaces ?? [],
+        (cwd) => fs.exists(path.resolve(root, cwd)),
+        { concurrency: "unbounded" },
+      );
+      const { hash, workspaces } = yield* hashViteSourceInput(
+        vite,
+        Effect.succeed(previousWorkspaces),
+      );
+      return { input: yield* hashInput(ctx, root, hash), additionalWorkspaces: workspaces };
+    }),
+    dev: Effect.fn(function* (ctx) {
+      const devServer = yield* viteDev(
+        vite.rootDir,
+        ctx.env ?? {},
+        {
+          main: vite.main,
+          compatibilityDate: ctx.compatibility.date,
+          compatibilityFlags: ctx.compatibility.flags,
+          viteEnvironments: vite.viteEnvironments,
+          worker: {
+            name: ctx.workerName,
+            bindings: ctx.worker.bindings,
+            durableObjectNamespaces: ctx.worker.durableObjectNamespaces,
+            hyperdrives: ctx.worker.hyperdrives,
+            queueConsumers: yield* ctx.worker.queueConsumers,
+            assets: ctx.worker.assets,
+          },
+          context: ctx.runtimeContext,
+        },
+        { port: 0 },
+        vite.mode,
+        describeEntry(ctx),
+      );
+      return {
+        mode: "server",
+        url: new URL(devServer.resolvedUrls!.local[0]),
+      } satisfies SourceDevHandle;
+    }),
+  };
+};

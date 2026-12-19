@@ -12,10 +12,8 @@ import { Consumer } from "./Consumer.ts";
 import type { Queue } from "./Queue.ts";
 
 /**
- * Subscriber settings — the same shape Cloudflare's `Consumer`
- * accepts. `consumeQueueMessages(queue, props, handler)` passes these
- * through to the auto-created `Cloudflare.Queues.Consumer` so a single
- * call captures both runtime and deploy-time intent.
+ * Subscriber settings for `consumeQueueMessages(queue, props, handler)`.
+ * Consumer settings are forwarded to the auto-created Cloudflare resource.
  */
 export interface MessagesProps {
   /** Maximum messages per batch. */
@@ -34,6 +32,12 @@ export interface MessagesProps {
    * forwarded to Cloudflare.
    */
   retryDelay?: Duration.Input;
+  /**
+   * How to settle messages the handler leaves untouched when it succeeds.
+   * A failed handler always retries its unsettled messages.
+   * @default "ack"
+   */
+  unsettled?: "ack" | "retry";
   /**
    * Queue that receives messages after `maxRetries` failed deliveries.
    * Pass the Queue resource, a `Queue.ref(...)` to one, or a queue name.
@@ -70,6 +74,24 @@ export const toConsumerSettings = (props: MessagesProps) => ({
  */
 export type Message<Body = unknown> = cf.Message<Body>;
 
+/** Acknowledge one queue message when the Effect runs. */
+export const ackMessage = <Body>(message: Message<Body>): Effect.Effect<void> =>
+  Effect.sync(() => message.ack());
+
+/**
+ * Retry one queue message when the Effect runs. An explicit delay is
+ * rounded up to whole seconds. Omit it to use the consumer's retry delay.
+ */
+export const retryMessage = <Body>(
+  message: Message<Body>,
+  delay?: Duration.Input,
+): Effect.Effect<void> =>
+  Effect.sync(() =>
+    delay === undefined
+      ? message.retry()
+      : message.retry({ delaySeconds: DurationUtil.toSeconds(delay) }),
+  );
+
 /**
  * Subscribe to a Cloudflare Queue with an Effect stream handler.
  *
@@ -83,12 +105,10 @@ export type Message<Body = unknown> = cf.Message<Body>;
  *   this Worker. No manual `Consumer` wiring needed in
  *   `alchemy.run.ts`.
  *
- * Acking semantics: if `process` succeeds, every message in the
- * batch is `ack()`ed; if it fails, every message is `retry()`ed
- * and Cloudflare applies `maxRetries` / `retryDelay` from the
- * settings before dead-lettering. Per-message control is still
- * available by calling `msg.ack()` / `msg.retry()` inside the
- * handler.
+ * The handler can acknowledge or retry each message. When it finishes,
+ * Alchemy settles only the messages it left untouched. Success acknowledges
+ * them by default, or retries them with `unsettled: "retry"`. Failure
+ * logs the cause and retries them using the consumer settings.
  *
  * ### Consuming a Queue
  * **Example:** Handle each batch as a Stream
@@ -97,6 +117,25 @@ export type Message<Body = unknown> = cf.Message<Body>;
  *   Stream.runForEach(stream, (msg) => Effect.log(`event ${msg.body.id}`)),
  * );
  * ```
+ *
+ * ### Settling Messages Individually
+ * **Example:** Acknowledge accepted messages and delay a retry
+ * ```typescript
+ * yield* Cloudflare.Queues.consumeQueueMessages<MyEvent>(queueResource, (stream) =>
+ *   Stream.runForEach(stream, (message) =>
+ *     Effect.gen(function* () {
+ *       const accepted = yield* tryProcess(message.body);
+ *       if (accepted) {
+ *         yield* Cloudflare.Queues.ackMessage(message);
+ *       } else {
+ *         yield* Cloudflare.Queues.retryMessage(message, "30 seconds");
+ *       }
+ *     }),
+ *   ),
+ * );
+ * ```
+ * The native `message.ack()` and `message.retry({ delaySeconds })` methods
+ * also settle the message immediately.
  *
  * ### Tuning Batching and Retries
  * **Example:** Batch size, wait time, and retry backoff
@@ -256,7 +295,9 @@ export const EventSourceLive = Layer.effect(
       // A worker can consume multiple queues — each subscribe registers
       // its own listener and they all see every queue event, so the
       // queue-name match is what scopes the handler.
-      yield* listenQueue<Body, Req>(yield* queue.queueName, process);
+      yield* listenQueue<Body, Req>(yield* queue.queueName, process, {
+        unsettled: props.unsettled,
+      });
     }) as EventSourceService;
   }),
 );

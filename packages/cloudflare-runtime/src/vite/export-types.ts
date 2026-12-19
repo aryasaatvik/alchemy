@@ -7,8 +7,6 @@ const WRAPPER_FACTORIES = {
   WorkflowEntrypoint: "createWorkflowEntrypointWrapper",
 } satisfies Record<ExportType, string>;
 
-const IDENTIFIER_REGEX = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
-
 /**
  * Names the generated Worker entry already uses, and which therefore cannot be
  * taken over by a user export.
@@ -47,15 +45,13 @@ export function mergeExportTypes(configured: ExportTypes, detected: ExportTypes)
   return { ...detected, ...configured };
 }
 
-/**
- * Renders the wrapper exports for the generated Worker entry.
- *
- * An export whose name is not a valid identifier (`export { x as "a-b" }`)
- * cannot be re-exported by the wrapper module, so it is skipped rather than
- * emitting a module that fails to parse.
- */
+/** Render each wrapper under the exact export name from the Worker module. */
 export function renderExportWrappers(exportTypes: ExportTypes): Array<string> {
   return Object.entries(exportTypes)
-    .filter(([name]) => IDENTIFIER_REGEX.test(name) && !RESERVED_EXPORT_NAMES.has(name))
-    .map(([name, type]) => `export const ${name} = ${WRAPPER_FACTORIES[type]}("${name}");`);
+    .filter(([name]) => !RESERVED_EXPORT_NAMES.has(name))
+    .map(([name, type], index) => {
+      const local = `Wrapped${index}`;
+      const exported = JSON.stringify(name);
+      return `const ${local} = ${WRAPPER_FACTORIES[type]}(${exported});\nexport { ${local} as ${exported} };`;
+    });
 }
