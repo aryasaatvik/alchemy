@@ -225,5 +225,5 @@ jobs:
       # dev dependency fails here instead of in a user's project. It does
       # nothing when alchemy was not packed.
       - name: Type-check alchemy's declarations as a consumer
-        if: steps.pack.outputs.package-count != '0'
+        if: github.repository == 'alchemy-run/alchemy' && steps.pack.outputs.package-count != '0'
         run: node scripts/test-types-consumer.ts
