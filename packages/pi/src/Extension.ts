@@ -1,7 +1,12 @@
 import type { Sandbox } from "@alchemy.run/ai/Sandbox";
 import type { ThreadStateStore } from "@alchemy.run/ai/ThreadState";
 import type { AssistantMessage, Message } from "@earendil-works/pi-ai";
-import type { JsonObject, ToolExecutionResult, ToolHookCall } from "@earendil-works/pi-durable";
+import type {
+  CompactionHooks,
+  JsonObject,
+  ToolExecutionResult,
+  ToolHookCall,
+} from "@earendil-works/pi-durable";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
@@ -11,10 +16,20 @@ import type { AnyTool, ToolRequirements, ToolServices } from "./Tool.ts";
 
 const ExtensionTypeId = "~alchemy/Pi/Extension" as const;
 
+/**
+ * How a section joins the system prompt. Pi wraps each in a tag named by its
+ * key; `tag: false` puts its text in as it is.
+ */
+export interface SectionOptions {
+  readonly tag?: boolean;
+}
+
 /** What an extension declares: its static prompt sections and the tools it brings. */
 export interface ExtensionSpec {
   /** System prompt sections that never change, by key. */
-  readonly sections?: Readonly<Record<string, string>>;
+  readonly sections?: Readonly<
+    Record<string, string | ({ readonly text: string } & SectionOptions)>
+  >;
   /** Tools that come with the extension: enabled where it is selected. */
   readonly tools?: ReadonlyArray<AnyTool>;
 }
@@ -31,16 +46,26 @@ export interface SectionInput {
 }
 
 /**
+ * A conversation as a generation hook and `Pi.ModelRequest` name it: the
+ * name it was created with (`createConversation({ name })`, `fork`), which
+ * `conversationByName` finds it by. A conversation without one, such as
+ * Pi's root (`root()`), is its id as a string: the root's is `"1"`.
+ */
+export type ConversationName = string;
+
+/** Renders a dynamic section; `undefined` leaves it out. */
+export type SectionRender = (
+  input: SectionInput,
+) => Effect.Effect<string | undefined, never, ExtensionServices>;
+
+/**
  * What an extension does: sections rendered before each model request,
  * and hooks on the harness's tool calls and generations. Every function
  * is an Effect; return `undefined` to change nothing.
  */
 export interface ExtensionImpl {
   readonly sections?: Readonly<
-    Record<
-      string,
-      (input: SectionInput) => Effect.Effect<string | undefined, never, ExtensionServices>
-    >
+    Record<string, SectionRender | ({ readonly render: SectionRender } & SectionOptions)>
   >;
   readonly hooks?: {
     /** Block a call (`Pi.block(reason)`) or rewrite its arguments. */
@@ -56,27 +81,61 @@ export interface ExtensionImpl {
       call: ToolHookCall,
       result: ToolExecutionResult,
     ) => Effect.Effect<ToolExecutionResult | undefined, never, ExtensionServices>;
-    /** Replace the messages of one model request. */
+    /**
+     * Replace the messages of one model request, or end the run before it
+     * is sent (`Pi.stop(reason)`). `conversation` is the name of the
+     * conversation the request runs for ({@link ConversationName}).
+     */
     readonly beforeRequest?: (request: {
       readonly messages: ReadonlyArray<Message>;
+      readonly conversation: ConversationName;
     }) => Effect.Effect<
-      { readonly messages: ReadonlyArray<Message> } | undefined,
+      { readonly messages: ReadonlyArray<Message> } | Stop | undefined,
       never,
       ExtensionServices
     >;
-    /** Observe each answer. */
+    /** Observe each answer of the conversation named `conversation`. */
     readonly afterResponse?: (
       message: AssistantMessage,
+      conversation: ConversationName,
     ) => Effect.Effect<void, never, ExtensionServices>;
-    /** Keep a run going with another user message instead of ending it. */
+    /**
+     * Keep a run of the conversation named `conversation` going with another
+     * user message instead of ending it.
+     */
     readonly onYield?: (
       answer: AssistantMessage,
+      conversation: ConversationName,
     ) => Effect.Effect<{ readonly continue: string } | undefined, never, ExtensionServices>;
+    /**
+     * Before Pi summarizes older entries: decline the compaction, or give
+     * the summary yourself.
+     */
+    readonly beforeCompact?: (
+      compaction: Parameters<CompactionHooks["beforeCompact"]>[0],
+    ) => Effect.Effect<
+      { readonly decline: true } | { readonly summary: string } | undefined,
+      never,
+      ExtensionServices
+    >;
   };
 }
 
 /** Block a tool call with this reason, shown to the model. */
 export const block = (reason: string) => ({ block: reason }) as const;
+
+/** What `Pi.stop` returns: end the run instead of sending its request. */
+export interface Stop {
+  readonly stop: string;
+}
+
+/**
+ * End the run from a `beforeRequest` hook, as `Conversation.abort()` ends
+ * one: the request is not sent, and the run's inputs and those queued behind
+ * it settle `unanswered` with reason `aborted`. The reason is logged with the
+ * extension's name; Pi keeps no reason for an abort.
+ */
+export const stop = (reason: string): Stop => ({ stop: reason });
 
 export interface ExtensionClass<
   Self,

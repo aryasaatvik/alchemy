@@ -499,6 +499,11 @@ describe("AI.Process", { tags: ["unit"] }, () => {
                     { type: "text-end", id: "done" },
                   ]
                 : [{ type: "tool-call", id: call.name, ...call, providerExecuted: false }];
+            parts.push({
+              type: "finish",
+              reason: call === undefined ? "stop" : "tool-calls",
+              usage: { inputTokens: { uncached: 1 }, outputTokens: { total: 1 } },
+            });
             return Stream.fromIterable(parts);
           },
         }),
@@ -962,6 +967,11 @@ const Replies = Layer.effect(
         { type: "text-start", id: "t" },
         { type: "text-delta", id: "t", delta: "ok" },
         { type: "text-end", id: "t" },
+        {
+          type: "finish",
+          reason: "stop",
+          usage: { inputTokens: { uncached: 1 }, outputTokens: { total: 1 } },
+        },
       ) as never,
   }),
 );

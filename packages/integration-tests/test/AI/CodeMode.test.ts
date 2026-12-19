@@ -1,4 +1,5 @@
 import * as AI from "@alchemy.run/ai";
+import { programBody } from "@alchemy.run/ai/CodeModeProgram";
 import { describe, expect, it } from "@alchemy.run/test";
 import { RuntimeContext } from "alchemy/RuntimeContext";
 import * as Effect from "effect/Effect";
@@ -55,10 +56,10 @@ const run = (CodeModeLive: Layer.Layer<AI.CodeModeConvention, never, AI.Eval>, c
     ),
   );
 
-describe("AI.programBody", { tags: ["unit"] }, () => {
+describe("programBody", { tags: ["unit"] }, () => {
   it("a module returns its default export, and its imports are lookups", () => {
     expect(
-      AI.programBody(
+      programBody(
         [
           'import { Effect, Option as O } from "effect";',
           'import * as Arr from "effect/Array";',
@@ -87,7 +88,7 @@ describe("AI.programBody", { tags: ["unit"] }, () => {
       "// export default 1;",
       "export default prompt;",
     ].join("\n");
-    expect(AI.programBody(source)).toEqual({
+    expect(programBody(source)).toEqual({
       module: true,
       body: [
         "const prompt = `",
@@ -102,11 +103,11 @@ describe("AI.programBody", { tags: ["unit"] }, () => {
   });
 
   it("a default export by name, or of a named function, is the result", () => {
-    expect(AI.programBody("const answer = 1;\nexport { answer as default };")).toEqual({
+    expect(programBody("const answer = 1;\nexport { answer as default };")).toEqual({
       module: true,
       body: "const answer = 1;\n__alchemyOut = answer;\nvar __alchemyOut; return __alchemyOut;",
     });
-    expect(AI.programBody("export default function main() {}\n[1].map(main);")).toEqual({
+    expect(programBody("export default function main() {}\n[1].map(main);")).toEqual({
       module: true,
       body: "               function main() {} __alchemyOut = main;\n[1].map(main);\nvar __alchemyOut; return __alchemyOut;",
     });
@@ -125,7 +126,7 @@ describe("AI.programBody", { tags: ["unit"] }, () => {
       "  read as other,",
       "};",
     ].join("\n");
-    const { body } = AI.programBody(source);
+    const { body } = programBody(source);
     const written = source.split("\n");
     const lines = body.split("\n");
     // The line the body adds to return the default export is its last.
@@ -138,18 +139,18 @@ describe("AI.programBody", { tags: ["unit"] }, () => {
 
   it("the body of a generator is left as it is", () => {
     const body = "const { sum } = yield* tools.add({ a: 2, b: 3 });\nreturn sum;";
-    expect(AI.programBody(body)).toEqual({ module: false, body });
+    expect(programBody(body)).toEqual({ module: false, body });
   });
 
   it("a program that does not parse throws where it stops", () => {
-    expect(AI.programBody("const a = 1;\nexport default a +;")).toEqual({
+    expect(programBody("const a = 1;\nexport default a +;")).toEqual({
       module: false,
       body: 'throw new SyntaxError("Unexpected token (2:18)");',
     });
   });
 
   it("a function body is left as it is, without the fence a model put around it", () => {
-    expect(AI.programBody("```js\nreturn 1;\n```")).toEqual({ module: false, body: "return 1;" });
+    expect(programBody("```js\nreturn 1;\n```")).toEqual({ module: false, body: "return 1;" });
   });
 });
 
