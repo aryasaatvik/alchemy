@@ -1,3 +1,4 @@
+import type * as cf from "@cloudflare/workers-types";
 import { RuntimeContext } from "alchemy/RuntimeContext";
 import {
   getWorkerExport as getSharedWorkerExport,
@@ -13,7 +14,9 @@ import {
 import type { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import { CloudflareEnvironment } from "../CloudflareEnvironmentService.ts";
+import { runtimeIdentityLayer } from "../CloudflareEnvironmentService.ts";
+import { Framework } from "../Website/Framework.ts";
+import { registerNativeBuild } from "./runEffect.ts";
 import {
   ExportedHandlerMethods,
   WorkerExecutionContext,
@@ -35,13 +38,43 @@ export type WorkerBuild<Export = any> = SharedWorkerBuild<Export, WorkerRuntimeC
 const buildOptions: SharedBuildOptions = {
   ...workerdBuildOptions,
   extra: (env) =>
-    Layer.succeed(
-      CloudflareEnvironment,
-      // TODO(sam): fix this with maybe a CloudflareAccountId Effect service
-      // @ts-expect-error - this is hacky, but we only need and have this property
-      Effect.succeed({ account: (env as any).ALCHEMY_CLOUDFLARE_ACCOUNT_ID }),
+    runtimeIdentityLayer(
+      typeof env.ALCHEMY_CLOUDFLARE_ACCOUNT_ID === "string"
+        ? env.ALCHEMY_CLOUDFLARE_ACCOUNT_ID
+        : undefined,
     ),
 };
+
+interface FrameworkHandler {
+  readonly fetch?: (
+    request: Request,
+    env: Record<string, unknown>,
+    ctx: cf.ExecutionContext,
+  ) => Response | Promise<Response>;
+}
+
+type LoadFramework = () => FrameworkHandler | Promise<FrameworkHandler>;
+
+const frameworkFetch = (
+  loadFramework: LoadFramework,
+  request: Request,
+  env: Record<string, unknown>,
+  ctx: cf.ExecutionContext,
+) =>
+  Effect.promise(async () => {
+    const framework = await loadFramework();
+    if (framework.fetch !== undefined) return framework.fetch(request, env, ctx);
+    const assets = env.ASSETS;
+    if (
+      typeof assets === "object" &&
+      assets !== null &&
+      "fetch" in assets &&
+      typeof assets.fetch === "function"
+    ) {
+      return assets.fetch(request);
+    }
+    return new Response("Not Found", { status: 404 });
+  });
 
 /**
  * Makes the WorkerEntrypoint class and bridges to Effect fetch and RPC calls.
@@ -52,18 +85,45 @@ export const makeWorkerBridge = (
     stack,
     entrypoint,
     prewarm,
+    framework,
   }: {
     stack: { name: string; stage: string };
     entrypoint: any;
     prewarm?: boolean;
+    framework?: LoadFramework;
   },
 ) =>
   makeWorkerdWorkerBridge<WorkerRuntimeContext>(Base, {
     entrypoint,
-    stack,
     prewarm,
-    buildOptions,
+    stack,
+    buildOptions:
+      framework === undefined
+        ? buildOptions
+        : {
+            ...buildOptions,
+            extra: (env) =>
+              Layer.merge(
+                buildOptions.extra!(env),
+                Layer.succeed(Framework, {
+                  fetch: (request) =>
+                    WorkerExecutionContext.pipe(
+                      Effect.flatMap((ctx) => frameworkFetch(framework, request, env, ctx.raw)),
+                    ),
+                }),
+              ),
+          },
+    ...(framework === undefined
+      ? {}
+      : {
+          fetchFallback: (
+            request: Request,
+            env: Record<string, unknown>,
+            ctx: cf.ExecutionContext,
+          ) => frameworkFetch(framework, request, env, ctx),
+        }),
     handlers: ExportedHandlerMethods,
+    onBuild: registerNativeBuild,
     services: (ctx, env, built) =>
       Layer.mergeAll(
         Layer.succeed(WorkerExecutionContext, fromExecutionContext(ctx as any, env)),

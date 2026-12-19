@@ -23,7 +23,7 @@ const withEnv =
   <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     Effect.provideService(effect, ConfigProvider.ConfigProvider, ConfigProvider.fromUnknown(env));
 
-const services = Layer.provide(Workerd.WorkerdLive, NodeServices.layer);
+const services = Layer.provideMerge(Workerd.WorkerdLive, NodeServices.layer);
 
 // Each probe owns its agent and consumes the body before releasing it. Global
 // fetch can throw outside its promise in Undici's setTypeOfService on macOS
@@ -101,7 +101,9 @@ layer(services, { excludeTestServices: true })((it) => {
         message: "Worker must specify compatibilityDate.",
         detail: {
           service: "test",
-          stderr: "service test: Worker must specify compatibilityDate.",
+          stderr: expect.stringMatching(
+            /^service test: Worker must specify compatibilityDate\.\s*$/,
+          ),
         },
       });
     }),
@@ -154,7 +156,7 @@ layer(services, { excludeTestServices: true })((it) => {
           subtag: "WorkerdStartFailed",
           detail: { stderr: "config rejected", exitCode: 1 },
         });
-      }).pipe(Effect.provide(NodeServices.layer)),
+      }),
     { timeout: 30_000 },
   );
 
@@ -171,8 +173,79 @@ layer(services, { excludeTestServices: true })((it) => {
           .serve(largeConfig, undefined, options)
           .pipe(Effect.timeout(300), Effect.flip, Effect.scoped);
         expect(error).toMatchObject({ _tag: "TimeoutError" });
-      }).pipe(Effect.provide(NodeServices.layer)),
+      }),
     { timeout: 30_000 },
+  );
+
+  const compatibilityWarning =
+    "service plugin:entry: The compatibility flag enable_request_signal became the default as of 2026-11-17 so does not need to be specified anymore.";
+  const startupConfig: Config = {
+    sockets: [{ name: "test", address: "localhost:0", service: { name: "test" } }],
+  };
+  const fakeWorkerd = (stderr: string, finish: string) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const dir = yield* fs.makeTempDirectoryScoped();
+      const bin = path.join(dir, "workerd");
+      // Close stderr independently before exit or readiness, as a child is
+      // allowed to do. The runtime must keep waiting for its control or exit event.
+      yield* fs.writeFileString(
+        bin,
+        `#!${process.execPath}
+const fs = require("node:fs");
+process.stdin.resume();
+process.stdin.on("end", () => {
+  fs.writeSync(2, ${JSON.stringify(stderr)});
+  fs.closeSync(2);
+  setTimeout(() => { ${finish} }, 75);
+});
+`,
+      );
+      yield* fs.chmod(bin, 0o700);
+      return bin;
+    });
+
+  for (const [fatal, subtag] of [
+    ['Socket "test": bind(): Address already in use (os error 48)', "AddressInUse"],
+    ["workerd: unable to initialize the runtime", "WorkerdStartFailed"],
+  ] as const) {
+    it.effect.skipIf(process.platform === "win32")(
+      `classifies ${subtag} after a compatibility diagnostic`,
+      () =>
+        Effect.gen(function* () {
+          const workerd = yield* Workerd.Workerd;
+          const stderr = `${compatibilityWarning}\n${fatal}\n`;
+          const bin = yield* fakeWorkerd(stderr, "process.exitCode = 7;");
+          const error = yield* workerd.serve(startupConfig, {}, { bin }).pipe(Effect.flip);
+          expect(error).toMatchObject({
+            subtag,
+            detail: { stderr, exitCode: 7, signal: null },
+          });
+          expect(error.message).toContain(fatal);
+          expect(error.message).not.toContain(compatibilityWarning);
+        }),
+    );
+  }
+
+  it.effect.skipIf(process.platform === "win32")(
+    "starts and exits cleanly after a compatibility diagnostic",
+    () =>
+      Effect.gen(function* () {
+        const workerd = yield* Workerd.Workerd;
+        const bin = yield* fakeWorkerd(
+          `${compatibilityWarning}\n`,
+          `fs.writeSync(3, '{"event":"listen","socket":"test","port":12345}\\n');`,
+        );
+        const exited = Promise.withResolvers<Workerd.WorkerdExit>();
+        const ports = yield* workerd.serve(startupConfig, {}, { bin, onExit: exited.resolve });
+        expect(ports).toEqual({ test: 12345 });
+        expect(yield* Effect.promise(() => exited.promise)).toMatchObject({
+          exitCode: 0,
+          signal: null,
+          stderr: compatibilityWarning,
+        });
+      }),
   );
 
   // On Windows, workerd/kj does not enforce exclusive socket binding by

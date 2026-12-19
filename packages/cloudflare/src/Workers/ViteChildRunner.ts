@@ -217,10 +217,19 @@ const program = Effect.scoped(
                 access: devAccess,
               },
               context: runtimeContext,
-              entrypoints: selfEntrypoints,
+              entrypoints: [
+                ...selfEntrypoints,
+                ...(config.effectEntry?.exports ?? []).flatMap((entry) =>
+                  entry.kind === "entrypoint" ||
+                  (entry.kind === "native" && entry.nativeKind === "entrypoint")
+                    ? [entry.name]
+                    : [],
+                ),
+              ],
             },
             { host: viteHost, port: vitePort, strictPort: false },
             viteMode,
+            config.effectEntry,
           ).pipe(Effect.map((server) => server.resolvedUrls?.local[0]));
     if (!url) {
       return yield* Effect.die("Dev server child started without a local URL");

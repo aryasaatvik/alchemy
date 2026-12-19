@@ -17,6 +17,8 @@ import {
 import GatewayCaller from "./fixtures/tagged-entrypoint/caller.ts";
 import GatewayHostLive from "./fixtures/tagged-entrypoint/host.ts";
 import UnimplementedLive, { Unimplemented } from "./fixtures/tagged-entrypoint/unimplemented.ts";
+import NamedWorker from "./fixtures/vitest-bundle/named-worker.ts";
+import { makeNativeRolldownWorker } from "./fixtures/vitest-bundle/native-rolldown-worker.ts";
 import type { Api } from "./fixtures/worker-entrypoint-binding/entrypoint-target-worker.ts";
 
 // `dev: true` runs local providers behind the RPC sidecar proxy by default,
@@ -261,4 +263,82 @@ test.provider(
     tags: ["provider:cloudflare", "provider:cloudflare:worker", "local"],
     timeout: 180_000,
   },
+);
+
+test.provider(
+  "a Rolldown Effect Worker serves named RPC with request services beside fetch and Durable Objects",
+  (stack) =>
+    Effect.gen(function* () {
+      yield* stack.destroy();
+      const { caller, target } = yield* stack.deploy(
+        Effect.gen(function* () {
+          const target = yield* NamedWorker;
+          const caller = yield* Cloudflare.Worker("NamedEffectCaller", {
+            main: pathe.resolve(import.meta.dirname, "fixtures/vitest-bundle/named-caller.mjs"),
+            env: {
+              RENDERER: Cloudflare.WorkerEntrypoint(target, {
+                entrypoint: "PreviewRenderer",
+                props: { documentHeight: 720 },
+              }),
+            },
+          });
+          return { caller, target };
+        }),
+      );
+
+      expect(yield* getTextReady(target.url!)).toBe("TemplatePreview: 137,80,78,71");
+      const call = (search = "") => `${caller.url}/${search}`;
+      expect(JSON.parse(yield* getTextReady(call()))).toEqual({
+        ok: false,
+        status: 400,
+        message: "URL is required",
+      });
+      for (const url of ["https://preview.test/one", "https://preview.test/two"]) {
+        expect(JSON.parse(yield* getTextReady(call(`?url=${url}`)))).toEqual({
+          ok: true,
+          value: {
+            png: [137, 80, 78, 71],
+            width: 640,
+            height: 480,
+            documentHeight: 720,
+            settled: true,
+          },
+        });
+      }
+      for (const [query, message] of [
+        ["?url=defect", "unexpected renderer defect"],
+        ["?method=fail", "renderer failed"],
+        ["?method=missing", 'Method "missing" not found'],
+      ]) {
+        const response = yield* HttpClient.get(call(query));
+        expect(response.status).toBe(502);
+        expect(yield* response.text).toContain(message);
+      }
+    }).pipe(Effect.ensuring(stack.destroy().pipe(Effect.orDie))),
+  { tags: ["provider:cloudflare", "provider:cloudflare:worker", "local"], timeout: 90_000 },
+);
+
+test.provider(
+  "Rolldown dev preserves native entrypoint props and Durable Object identity on redeploy",
+  (stack) =>
+    Effect.gen(function* () {
+      yield* stack.destroy();
+      const { url } = yield* stack.deploy(makeNativeRolldownWorker("first"));
+      const first = JSON.parse(yield* getTextReady(url!));
+      expect(first).toMatchObject({
+        count: 1,
+        message: "Bound native Rolldown RPC!",
+        revision: "first",
+      });
+
+      const redeployed = yield* stack.deploy(makeNativeRolldownWorker("second"));
+      const second = JSON.parse(yield* getTextReady(redeployed.url!));
+      expect(second).toEqual({
+        count: 2,
+        id: first.id,
+        message: "Bound native Rolldown RPC!",
+        revision: "second",
+      });
+    }).pipe(Effect.ensuring(stack.destroy().pipe(Effect.orDie))),
+  { tags: ["provider:cloudflare", "provider:cloudflare:worker", "local"], timeout: 90_000 },
 );

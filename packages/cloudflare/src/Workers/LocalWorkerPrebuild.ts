@@ -18,6 +18,7 @@ import { getCompatibility } from "./Compatibility.ts";
 import type { ModuleRule } from "./Sources/Prebuilt.ts";
 import { isPythonMain } from "./Sources/Python.ts";
 import {
+  describeEffectExports,
   makeEffectVirtualEntry,
   WorkerBundle,
   type WorkerBundleOptions,
@@ -352,9 +353,14 @@ export const prepareLocalWorker: Effect.Effect<
           ...options,
           entry:
             options.entry.kind === "effect"
-              ? makeEffectVirtualEntry(options.entry.exports, options.stack, {
-                  prewarm: options.entry.prewarm,
-                })("")
+              ? makeEffectVirtualEntry(
+                  describeEffectExports(options.entry.exports),
+                  options.stack,
+                  {
+                    entryWrapper: options.entry.entryWrapper,
+                    prewarm: options.entry.prewarm,
+                  },
+                )("")
               : options.entry,
         }),
       );

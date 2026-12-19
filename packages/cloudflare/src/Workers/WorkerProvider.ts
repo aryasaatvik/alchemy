@@ -6,7 +6,7 @@ import * as workersUnstable from "@distilled.cloud/cloudflare/unstable/workers";
 import * as workers from "@distilled.cloud/cloudflare/workers";
 import * as wfp from "@distilled.cloud/cloudflare/workers-for-platforms";
 import { Unowned, Unresolved } from "alchemy/AdoptPolicy";
-import { dotAlchemyDirectory } from "alchemy/AlchemyContext";
+import { AlchemyContext, dotAlchemyDirectory } from "alchemy/AlchemyContext";
 import { Artifacts } from "alchemy/Artifacts";
 import {
   type DeletedItem,
@@ -3033,6 +3033,7 @@ export const LiveWorkerProvider = () =>
                   parentName,
                   news.entrypoints,
                   Object.keys(parentExports ?? {}),
+                  news.exports,
                 )),
               }),
               annotations:
@@ -3486,7 +3487,12 @@ export const LiveWorkerProvider = () =>
             limits: news.limits,
             placement: news.placement,
             exports: nonEmptyExports(
-              yield* workerEntrypointExports(parentName, news.entrypoints, classNames),
+              yield* workerEntrypointExports(
+                parentName,
+                news.entrypoints,
+                classNames,
+                news.exports,
+              ),
             ),
             env: bindingsToPreviewEnv(metadataBindings),
           },
@@ -4108,7 +4114,12 @@ export const LiveWorkerProvider = () =>
         });
         Object.assign(
           exportsMap,
-          yield* workerEntrypointExports(name, news.entrypoints, Object.keys(exportsMap)),
+          yield* workerEntrypointExports(
+            name,
+            news.entrypoints,
+            Object.keys(exportsMap),
+            news.exports,
+          ),
         );
         const temporary = new Set([
           ...renamedClasses.map(({ from }) => from),
@@ -4938,6 +4949,11 @@ export const LiveWorkerProvider = () =>
               ),
             );
           }),
+        validate: Effect.fn(function* ({ fqn, news, bindings }) {
+          const alchemy = yield* Effect.serviceOption(AlchemyContext);
+          if (Option.isSome(alchemy) && alchemy.value.dev) return;
+          yield* assertCloudflareTelemetryCompatibility(fqn, news, bindings);
+        }),
         diff: Effect.fn(function* ({ id, fqn, news: desired, olds, output, newBindings }) {
           const { accountId } = yield* yield* CloudflareEnvironment;
           // Effect-valued `env` entries (tagged Worker classes / resource
@@ -4981,10 +4997,17 @@ export const LiveWorkerProvider = () =>
             !("namespace" in news && news.namespace != null) &&
             !output.namespace
           ) {
+            const declared = "exports" in news ? news.exports : undefined;
+            const named = yield* workerEntrypointExports(
+              output.workerName,
+              isResolved(entrypoints) ? entrypoints : undefined,
+              [],
+              isResolved(declared) ? declared : undefined,
+            );
             yield* checkPlannedWorkerExports(
               output.workerName,
               newBindings as ResourceBinding<Worker["Binding"]>[],
-              isResolved(entrypoints) ? Object.keys(entrypoints ?? {}) : [],
+              Object.keys(named),
               [
                 ...Object.keys(output.durableObjectNamespaces ?? {}),
                 ...Object.values(getDurableObjectTagMap(output.tags ?? [])),
@@ -5282,9 +5305,9 @@ export const LiveWorkerProvider = () =>
           const observed = { workerName: name };
           return hasAlchemyWorkerTags(id, settings.tags ?? []) ? observed : Unowned(observed);
         }),
-        precreate: Effect.fn(function* ({ id, news, session, bindings: declared }) {
+        precreate: Effect.fn(function* ({ id, fqn, news, session, bindings: declared }) {
           const { accountId } = yield* yield* CloudflareEnvironment;
-          yield* assertCloudflareTelemetryCompatibility(news as WorkerProps, declared);
+          yield* assertCloudflareTelemetryCompatibility(fqn, news as WorkerProps, declared);
           const name = yield* createWorkerName(id, news.name);
           // A version worker uploads to its parent's script during
           // reconcile; pre-creating a placeholder script under this
@@ -5480,7 +5503,16 @@ export const LiveWorkerProvider = () =>
               deletedClasses: [],
               transferredClasses: [],
             });
-            const plannedExports = new Set(Object.keys(doExports));
+            const namedEntrypoints = yield* workerEntrypointExports(
+              name,
+              undefined,
+              Object.keys(doExports),
+              news.exports,
+            );
+            const plannedExports = new Set([
+              ...Object.keys(doExports),
+              ...Object.keys(namedEntrypoints),
+            ]);
             if (isResolved(news.entrypoints)) {
               for (const key of Object.keys(news.entrypoints ?? {})) plannedExports.add(key);
             }
@@ -5492,7 +5524,14 @@ export const LiveWorkerProvider = () =>
             yield* checkExportLimit(name, plannedExports.size, temporary.length);
             const compatibility = getCompatibility(news);
             const mainModule = "main.js";
-            const placeholderScript = makePlaceholderScript(doClasses);
+            const workflowClasses = Object.entries(news.exports ?? {}).flatMap(([name, entry]) =>
+              entry.kind === "native" && entry.nativeKind === "workflow" ? [name] : [],
+            );
+            const placeholderScript = makePlaceholderScript(
+              doClasses,
+              Object.keys(namedEntrypoints),
+              workflowClasses,
+            );
             placeholder = yield* putWorkerScript({
               accountId,
               scriptName: name,
@@ -5501,9 +5540,9 @@ export const LiveWorkerProvider = () =>
                 mainModule,
                 bindings:
                   doClasses.length > 0
-                    ? doClasses.map((className) => ({
+                    ? durableObjects.map(({ bindingName, className }) => ({
                         type: "durable_object_namespace" as const,
-                        name: className,
+                        name: bindingName ?? className,
                         className,
                       }))
                     : undefined,
@@ -5513,7 +5552,7 @@ export const LiveWorkerProvider = () =>
                 compatibilityDate: compatibility.date,
                 compatibilityFlags: compatibility.flags,
                 containers,
-                exports: nonEmptyExports(doExports),
+                exports: nonEmptyExports({ ...doExports, ...namedEntrypoints }),
                 observability: yield* resolveObservability(news, bindings),
                 tags,
               },
@@ -5889,7 +5928,7 @@ export const LiveWorkerProvider = () =>
           session,
           protected: protectedFromDeletion,
         }) {
-          yield* assertCloudflareTelemetryCompatibility(news, bindings);
+          yield* assertCloudflareTelemetryCompatibility(fqn, news, bindings);
           if (news.preview?.of != null && news.version?.parent != null) {
             return yield* new WorkerPreviewConfigError({
               message: `preview and version cannot be set together. Use preview.of for branch/PR Previews; use version.parent / version.traffic for canaries and gradual rollouts.`,
@@ -6403,7 +6442,7 @@ const observedStorage = (
  *
  * @internal
  */
-const buildDurableObjectExports = (params: {
+export const buildDurableObjectExports = (params: {
   scriptName: string;
   observedNamespaces: readonly ObservedDurableObjectNamespace[];
   hostedClasses: readonly string[];
@@ -6604,28 +6643,44 @@ const groupRetiring = (retiring: ReadonlyArray<RetiringClass>) => {
 };
 
 /**
- * The `{ type: "worker", cache }` export entries for a Worker's configured
- * entrypoints. Fails when a name is also a Durable Object class: one export
- * name has exactly one type.
+ * Upload metadata for Effect entrypoints and configured entrypoint settings.
+ * A name shared with a Durable Object is invalid because the module has
+ * only one export of that name.
  *
  * @internal
  */
-const workerEntrypointExports = (
+export const workerEntrypointExports = (
   scriptName: string,
   entrypoints: WorkerProps["entrypoints"],
   durableObjectClasses: Iterable<string>,
+  declaredExports: WorkerProps["exports"],
 ) =>
   Effect.gen(function* () {
     const reserved = new Set(durableObjectClasses);
-    const exports: Record<string, workers.PutScriptMetadataExport> = {};
-    for (const [name, settings] of Object.entries(entrypoints ?? {})) {
+    const exports: Record<string, workers.PutScriptMetadataExport> = Object.create(null);
+    const names = new Set(Object.keys(entrypoints ?? {}));
+    for (const [name, entry] of Object.entries(declaredExports ?? {})) {
+      if (
+        entry.kind === "entrypoint" ||
+        (entry.kind === "native" && entry.nativeKind === "entrypoint")
+      ) {
+        names.add(name);
+      }
+      if (
+        entry.kind === "workflow" ||
+        (entry.kind === "native" && entry.nativeKind === "workflow")
+      ) {
+        reserved.add(name);
+      }
+    }
+    for (const name of names) {
       if (reserved.has(name)) {
         return yield* new InvalidWorkerEntrypoints({
           scriptName,
-          reason: `worker "${scriptName}" configures entrypoint "${name}", but "${name}" is a Durable Object export of this Worker. Entrypoint settings apply to WorkerEntrypoint exports and the default export only.`,
+          reason: `worker "${scriptName}" declares or configures entrypoint "${name}", but "${name}" is a Durable Object or Workflow export of this Worker. Entrypoint settings apply to WorkerEntrypoint exports and the default export only.`,
         });
       }
-      exports[name] = { type: "worker", cache: settings.cache };
+      exports[name] = { type: "worker", cache: entrypoints?.[name]?.cache };
     }
     return exports;
   });
@@ -6784,9 +6839,25 @@ function bumpMigrationTagVersion(oldTag: string | undefined): string | undefined
  * technique `DurableObjectBridge` uses) so that every RPC method name
  * resolves to the reset.
  */
-const makePlaceholderScript = (doClasses: readonly string[]) => {
+const makePlaceholderScript = (
+  doClasses: readonly string[],
+  entrypoints: readonly string[],
+  workflows: readonly string[],
+) => {
   const worker = `export default { fetch() { return new Response("Alchemy worker is being deployed...", { status: 503, headers: { "Cache-Control": "no-store" } }) } };\n`;
-  if (doClasses.length === 0) return worker;
+  const named =
+    entrypoints.length === 0
+      ? ""
+      : `import { WorkerEntrypoint } from "cloudflare:workers";
+${entrypoints.map((name, index) => `class Entrypoint${index} extends WorkerEntrypoint {}\nexport { Entrypoint${index} as ${JSON.stringify(name)} };`).join("\n")}
+`;
+  const workflowExports =
+    workflows.length === 0
+      ? ""
+      : `import { WorkflowEntrypoint } from "cloudflare:workers";
+${workflows.map((name, index) => `class Workflow${index} extends WorkflowEntrypoint { run() { throw new Error("Alchemy worker is being deployed..."); } }\nexport { Workflow${index} as ${JSON.stringify(name)} };`).join("\n")}
+`;
+  if (doClasses.length === 0) return worker + named + workflowExports;
   return `import { DurableObject } from "cloudflare:workers";
 
 const alchemyResetReason = ${JSON.stringify(placeholderResetReason)};
@@ -6804,7 +6875,7 @@ class AlchemyPlaceholderDurableObject extends DurableObject {
   alarm() { this.ctx.abort(alchemyResetReason); }
 }
 
-${worker}${doClasses.map((className, i) => `const Placeholder${i} = class extends AlchemyPlaceholderDurableObject {};\nexport { Placeholder${i} as ${JSON.stringify(className)} };`).join("\n")}
+${worker}${named}${workflowExports}${doClasses.map((className, i) => `const Placeholder${i} = class extends AlchemyPlaceholderDurableObject {};\nexport { Placeholder${i} as ${JSON.stringify(className)} };`).join("\n")}
 `;
 };
 
@@ -6824,12 +6895,14 @@ function mergeDurableObjectClasses(
   exportDerived: ReadonlyArray<{
     logicalId: string;
     className: string;
+    bindingName?: string;
     transferredFrom?: string | string[];
     storage?: "sqlite" | "legacy-kv";
   }>,
   bindingDerived: ReadonlyArray<{
     logicalId: string;
     className: string;
+    bindingName: string;
     transferredFrom?: string | string[];
     storage?: "sqlite" | "legacy-kv";
   }>,
@@ -7038,7 +7111,11 @@ const withClassDeletions = (
   return { ...(result?.action === "update" ? result : {}), action: "update", deletes };
 };
 
-function getDurableObjectBindings(bindings: ReadonlyArray<ResourceBinding>, workerName: string) {
+/** @internal */
+export function getDurableObjectBindings(
+  bindings: ReadonlyArray<ResourceBinding>,
+  workerName: string,
+) {
   // Resource authors (and the `make`/`yield* Tag`/plan-vs-apply machinery)
   // can register the same DO binding multiple times under the same logical
   // id — `binding()` is a plain `worker.bind` and intentionally has no

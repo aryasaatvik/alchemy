@@ -1,6 +1,11 @@
 import type { InputProps } from "alchemy/Input";
+import type { Named, Tag } from "alchemy/Named";
+import type { MakeShape, PlatformIdentity, PlatformServices } from "alchemy/Platform";
+import type { Rpc } from "alchemy/Rpc";
 import { effectClass } from "alchemy/Util/effect";
+import type { ConfigError } from "effect/Config";
 import * as Effect from "effect/Effect";
+import type { Container } from "../Containers/Container.ts";
 import type { Providers } from "../Providers.ts";
 import type { AssetsConfig } from "../Workers/Assets.ts";
 import {
@@ -10,16 +15,26 @@ import {
   type WorkerAssetsConfig,
   type WorkerBindingProps,
   type WorkerProps,
+  type WorkerServices,
+  type WorkerShape,
+  type WorkerTypeId,
 } from "../Workers/Worker.ts";
+import { Framework, frameworkPlanStub } from "./Framework.ts";
 
 export interface ViteProps<Bindings extends WorkerBindingProps = {}>
-  extends Omit<WorkerProps<Bindings>, "vite" | "main" | "assets" | "rules">, ViteOptions {
+  extends
+    Omit<WorkerProps<Bindings>, "vite" | "main" | "assets" | "rules" | "entryWrapper">,
+    ViteOptions {
   /**
    * Optional configuration for static asset routing behavior.
    * Supports `runWorkerFirst`, `htmlHandling`, `notFoundHandling`, etc.
    */
   assets?: AssetsConfig;
 }
+
+type ViteEffectProps = InputProps<
+  Omit<ViteProps, "script" | "source"> & { main: string; script?: never; source?: never }
+>;
 
 /**
  * A Cloudflare Worker deployed from a Vite project.
@@ -119,6 +134,24 @@ export interface ViteProps<Bindings extends WorkerBindingProps = {}>
  * const stage = yield* Alchemy.Stage;
  * const app = yield* Cloudflare.Website.Vite("Dashboard", {
  *   mode: stage === "prod" ? "production" : "sandbox",
+ * });
+ * ```
+ *
+ * ### Build-only Prerender Worker
+ * Framework prerender previews can use a separate Worker entry that has
+ * capture handlers and access to the built client assets. It shares the
+ * deployed Worker's compatibility settings; its modules are never deployed.
+ * The framework sets `TSS_PRERENDERING` in the build process before preview.
+ *
+ * **Example:** Separate prerender entry
+ * ```typescript
+ * const app = yield* Cloudflare.Website.Vite("App", {
+ *   main: "src/server.ts",
+ *   prerenderWorker: {
+ *     main: "src/prerender.ts",
+ *     env: { TSS_PRERENDERING: "true" },
+ *     assets: { runWorkerFirst: true },
+ *   },
  * });
  * ```
  *
@@ -244,6 +277,75 @@ export interface ViteProps<Bindings extends WorkerBindingProps = {}>
  * });
  * ```
  *
+ * ### Effect Implementation
+ * Pass an Effect as the third argument to use Worker bindings, queue
+ * consumers, cron handlers, Durable Objects and Workflows in your Vite app.
+ * Supply `main: import.meta.url` in the module that default-exports the Worker
+ * declaration, or pass its path relative to the Alchemy working directory.
+ * Alchemy imports that module during planning, so keep framework server
+ * imports, including Vite virtual modules, out of it.
+ *
+ * Vite supplies the framework server entry from its configured Worker
+ * environment. Set `serverEntry` relative to `rootDir` to override it with
+ * a custom module that exports a `fetch` handler. The generated entry
+ * imports that module and makes it available through `Website.Framework`.
+ * The Effect implementation's `fetch` handles each request that reaches
+ * the Worker. When it is omitted, the framework handles the request.
+ * The framework server loads on the first request forwarded to it.
+ * Without a framework handler, the fallback serves `env.ASSETS` or a 404.
+ * If the Effect module lives outside `rootDir`, add it to `memo.include` so
+ * edits invalidate the build.
+ *
+ * **Example:** TanStack Start with a queue consumer and native workflow
+ * ```typescript
+ * import * as Cloudflare from "@alchemy.run/cloudflare";
+ * import * as Workflows from "alchemy/Workflows";
+ * import * as Effect from "effect/Effect";
+ * import * as Response from "effect/http/HttpServerResponse";
+ * import * as Layer from "effect/Layer";
+ * import * as Schema from "effect/Schema";
+ * import * as Stream from "effect/Stream";
+ * import { Workflow } from "effect/workflow";
+ *
+ * const Jobs = Cloudflare.Queues.Queue("Jobs");
+ * const Greet = Workflow.make("Greet", {
+ *   payload: { name: Schema.String },
+ *   success: Schema.String,
+ *   idempotencyKey: ({ name }) => name,
+ * });
+ * const GreetLive = Workflows.layer(Greet, ({ name }) =>
+ *   Effect.succeed(`Hello, ${name}!`),
+ * );
+ *
+ * export default class App extends Cloudflare.Website.Vite<App>()(
+ *   "App",
+ *   { rootDir: "apps/web", main: import.meta.url },
+ *   Effect.gen(function* () {
+ *     const jobs = yield* Jobs;
+ *     yield* Cloudflare.Queues.consumeQueueMessages<string>(jobs, {}, (messages) =>
+ *       Stream.runForEach(messages, ({ body }) => Effect.logInfo(body)),
+ *     );
+ *     const greet = yield* Workflows.RunWorkflow(Greet);
+ *     const framework = yield* Cloudflare.Website.Framework;
+ *     return {
+ *       fetch: Effect.gen(function* () {
+ *         const request = yield* Cloudflare.Request;
+ *         if (request.method === "POST" && new URL(request.url).pathname === "/greet") {
+ *           const run = yield* greet.start({ name: "Sam" });
+ *           return Response.text(run.executionId, { status: 202 });
+ *         }
+ *         return Response.fromWeb(yield* framework.fetch(request));
+ *       }),
+ *     };
+ *   }).pipe(
+ *     Effect.provide(Layer.mergeAll(
+ *       Cloudflare.Queues.EventSourceLive,
+ *       GreetLive.pipe(Layer.provideMerge(Cloudflare.Workflows.NativeEngine)),
+ *     )),
+ *   ),
+ * ) {}
+ * ```
+ *
  * ### Class Form
  * Calling `Vite` with no arguments returns a constructor you can
  * `extend` to declare the Worker as a named class. The class is both
@@ -257,12 +359,56 @@ export interface ViteProps<Bindings extends WorkerBindingProps = {}>
  * const site = yield* Website;
  * ```
  *
+ * ### Report exceptions with Sentry
+ * Install `@sentry/cloudflare` and provide a `SENTRY_DSN` binding.
+ *
+ * **Example:** Instrument the generated Worker entry
+ * ```typescript
+ * // sentry.ts
+ * import type { WorkerEntryWrapper } from "@alchemy.run/cloudflare";
+ * import { withSentry } from "@sentry/cloudflare";
+ *
+ * const wrap: WorkerEntryWrapper<{ SENTRY_DSN: string }> = (worker) =>
+ *   withSentry((env) => ({ dsn: env.SENTRY_DSN }), worker);
+ * export default wrap;
+ * ```
+ *
+ * ```typescript
+ * import * as Cloudflare from "@alchemy.run/cloudflare";
+ * import * as Effect from "effect/Effect";
+ * import * as HttpServerResponse from "effect/http/HttpServerResponse";
+ *
+ * export default class App extends Cloudflare.Website.Vite<App>()(
+ *   "App",
+ *   { main: import.meta.url, entryWrapper: "./sentry.ts" },
+ *   Effect.succeed({ fetch: Effect.succeed(HttpServerResponse.text("Hello")) }),
+ * ) {}
+ * ```
+ *
  * @resource
  * @product Website
  * @category Workers & Compute
  */
 export const Vite: {
   <Self>(): {
+    <
+      const Id extends string,
+      Shape extends WorkerShape,
+      Req extends WorkerServices | PlatformServices | Tag,
+      PropsReq = never,
+    >(
+      id: Id,
+      props: ViteEffectProps | Effect.Effect<ViteEffectProps, ConfigError, PropsReq>,
+      impl: Effect.Effect<Shape, ConfigError, Req>,
+    ): Effect.Effect<
+      Worker & Rpc<Self>,
+      never,
+      Extract<Req, Container.Application<any>> | Providers | PropsReq
+    > &
+      Named<Id> &
+      PlatformIdentity<Id> & {
+        new (): MakeShape<Shape, WorkerShape> & Named<Id> & Tag<WorkerTypeId>;
+      };
     <const Bindings extends WorkerBindingProps = {}, Req = never>(
       id: string,
       propsEff?:
@@ -277,6 +423,21 @@ export const Vite: {
       }>;
     };
   };
+  <
+    const Id extends string,
+    Shape extends WorkerShape,
+    Req extends WorkerServices | PlatformServices,
+  >(
+    id: Id,
+    props: ViteEffectProps | Effect.Effect<ViteEffectProps, ConfigError>,
+    impl: Effect.Effect<Shape, ConfigError, Req>,
+  ): Effect.Effect<
+    Worker & Rpc<Shape>,
+    never,
+    Extract<Req, Container.Application<any>> | Providers
+  > &
+    Named<Id> &
+    PlatformIdentity<Id>;
   <const Bindings extends WorkerBindingProps = {}, Req = never>(
     id: string,
     propsEff?:
@@ -292,30 +453,68 @@ export const Vite: {
     never,
     Req | Providers
   >;
-} = (<const Bindings extends WorkerBindingProps = {}, Req = never>(
+} = ((
   id?: string,
-  propsEff?:
-    | InputProps<ViteProps<Bindings>>
-    | Effect.Effect<InputProps<ViteProps<Bindings>>, never, Req>,
-) =>
-  id === undefined
-    ? <const Bindings extends WorkerBindingProps = {}, Req = never>(
-        id: string,
-        propsEff?:
-          | InputProps<ViteProps<Bindings>>
-          | Effect.Effect<InputProps<ViteProps<Bindings>>, never, Req>,
-      ) => effectClass(Vite(id, propsEff))
-    : Worker(
-        id,
-        Effect.map(Effect.isEffect(propsEff) ? propsEff : Effect.succeed(propsEff), (props) => ({
-          ...props,
-          main: null,
-          vite: {
-            main: props?.main,
-            rootDir: props?.rootDir,
-            mode: props?.mode,
-            memo: props?.memo,
-            viteEnvironments: props?.viteEnvironments,
-          },
-        })),
-      )) as any;
+  propsEff?: InputProps<ViteProps> | Effect.Effect<InputProps<ViteProps>, ConfigError>,
+  impl?: Effect.Effect<WorkerShape, ConfigError>,
+) => {
+  const propsFor = <R>(
+    id: string,
+    propsEff:
+      | InputProps<ViteProps>
+      | Effect.Effect<InputProps<ViteProps>, ConfigError, R>
+      | undefined,
+    effect: boolean,
+  ) => {
+    const validate = (props: InputProps<ViteProps> | undefined) => {
+      if (!effect && props?.entryWrapper !== undefined) {
+        throw new Error(
+          `Website.Vite "${id}" entryWrapper requires an Effect Worker implementation`,
+        );
+      }
+      if (effect && (props?.script !== undefined || props?.source !== undefined)) {
+        throw new Error(
+          `Website.Vite "${id}" cannot combine an Effect implementation with script or source`,
+        );
+      }
+    };
+    if (!Effect.isEffect(propsEff)) validate(propsEff);
+    return Effect.map(Effect.isEffect(propsEff) ? propsEff : Effect.succeed(propsEff), (props) => {
+      validate(props);
+      const { entryWrapper, ...workerProps } = props ?? {};
+      return {
+        ...workerProps,
+        main: effect ? props?.main : null,
+        vite: {
+          main: effect ? undefined : props?.main,
+          ...(effect && { serverEntry: props?.serverEntry, entryWrapper }),
+          prerenderWorker: props?.prerenderWorker,
+          rootDir: props?.rootDir,
+          mode: props?.mode,
+          memo: props?.memo,
+          viteEnvironments: props?.viteEnvironments,
+        },
+      };
+    });
+  };
+
+  const providePlanFramework = (impl: Effect.Effect<WorkerShape, ConfigError>) =>
+    globalThis.__ALCHEMY_RUNTIME__
+      ? impl
+      : Effect.provideService(impl, Framework, frameworkPlanStub);
+
+  if (id === undefined) {
+    return (
+      id: string,
+      propsEff?: InputProps<ViteProps> | Effect.Effect<InputProps<ViteProps>, ConfigError>,
+      impl?: Effect.Effect<WorkerShape, ConfigError>,
+    ) =>
+      impl === undefined
+        ? effectClass(Worker(id, propsFor(id, propsEff, false)))
+        : Worker<unknown>()(id, propsFor(id, propsEff, true), providePlanFramework(impl));
+  }
+
+  return impl === undefined
+    ? Worker(id, propsFor(id, propsEff, false))
+    : Worker(id, propsFor(id, propsEff, true), providePlanFramework(impl));
+}) as any;
