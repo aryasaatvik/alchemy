@@ -94,7 +94,7 @@ it.live(
       );
       yield* Effect.gen(function* () {
         const provider = yield* Provider<Function>(Function.Type);
-        const news = { main, bundle: false } as const;
+        const news = { main, functionName: "fn", bundle: false } as const;
         const output = {
           functionName: "fn",
           functionArn: "arn",
@@ -133,7 +133,16 @@ it.live(
             provider.reconcile({ ...input, ...proposed, bindings: resolvedBindings, session }),
           );
           expect(exit._tag).toBe("Failure");
-          expect(requests.splice(0)).toEqual(probe ? [getFunction, "POST /"] : ["POST /"]);
+          // The fake has no full Function attributes, so a full reconcile
+          // reads it as missing. After IAM refuses the create, cleanup checks
+          // whether the function landed and, if absent, looks up its role.
+          expect(requests.splice(0)).toEqual([
+            ...(probe ? [getFunction] : []),
+            getFunction,
+            "POST /",
+            getFunction,
+            ...(sha === undefined ? ["POST /"] : []),
+          ]);
         });
 
         // A forced plan must discard any earlier hint for this same instance.
@@ -153,6 +162,7 @@ it.live(
         expect(yield* diff(unknownCode)).toEqual({ action: "update" });
         yield* expectFullReconcile(unknownCode);
         const image = {
+          functionName: "fn",
           architecture: "x86_64" as const,
           image: { uri: "123456789012.dkr.ecr.us-east-1.amazonaws.com/repo:latest" },
         };
@@ -161,7 +171,11 @@ it.live(
         yield* expectFullReconcile(container);
         // A reconcile without a matching plan cannot prove the bindings are unchanged.
         yield* expectFullReconcile(input);
-        const bundled = { ...input, news: { main }, olds: { main } };
+        const bundled = {
+          ...input,
+          news: { main, functionName: "fn" },
+          olds: { main, functionName: "fn" },
+        };
         for (sha of [undefined, "drifted"]) {
           expect(yield* diff(bundled)).toEqual({ action: "update" });
           expect(requests).toEqual([]);

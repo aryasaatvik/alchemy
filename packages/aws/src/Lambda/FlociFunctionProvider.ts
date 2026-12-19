@@ -30,13 +30,18 @@ import * as Lambda from "@distilled.cloud/aws/lambda";
 import * as s3 from "@distilled.cloud/aws/s3";
 import * as Bundle from "alchemy/Bundle/Bundle";
 import * as TempRoot from "alchemy/Bundle/TempRoot";
+import { packEnvValue, unpackEnvValue } from "alchemy/RuntimeContext";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Redacted from "effect/Redacted";
 import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
 import { Assets, AssetsLive } from "../Assets.ts";
+import { AWS_SERVICE_ENDPOINTS_ENV_VAR } from "../Environment.ts";
 import { flociProvidersUrl, makeDevWatchProvider } from "../Local/DevWatchProvider.ts";
+import { currentAwsSessionConfig, type AwsSessionConfig } from "../Local/FlociServices.ts";
 import {
   Function,
   FunctionProvider,
@@ -49,15 +54,50 @@ import { makeFunctionBundler, type FunctionBundleResult } from "./FunctionBundle
 const isFunctionImageProps = (props: FunctionProps): props is FunctionImageProps =>
   props.image !== undefined;
 
-const canResume = (news: FunctionProps, output: Function["Attributes"]) => {
+const canResume = Effect.fn(function* (news: FunctionProps, output: Function["Attributes"]) {
   // Image functions have no initial watch build to detect offline edits.
   if (isFunctionImageProps(news) || !output.codeSha256 || !output.code?.hash) {
-    return Effect.succeed(false);
+    return false;
   }
-  return Lambda.getFunction({ FunctionName: output.functionName }).pipe(
+  // Placement is session data outside a Function's props and bindings. A
+  // matching code hash cannot prove that its container endpoints or secret
+  // overrides still match after the supervisor restarts.
+  if ((yield* currentAwsSessionConfig).local?.lambda !== undefined) return false;
+  return yield* Lambda.getFunction({ FunctionName: output.functionName }).pipe(
     Effect.map((fn) => fn.Configuration?.CodeSha256 === output.codeSha256),
     Effect.catchTag("ResourceNotFoundException", () => Effect.succeed(false)),
   );
+});
+
+type LocalLambdaPlacement = NonNullable<NonNullable<AwsSessionConfig["local"]>["lambda"]>;
+
+const isPackedRedacted = (value: string | undefined) =>
+  Redacted.isRedacted(unpackEnvValue<unknown>(value));
+
+/**
+ * Place a local function's runtime environment inside its container (see
+ * `LocalLambdaPlacement` in `AWS/Local/FlociServices.ts`). An override
+ * keeps the encoding of the value it replaces: a Config-bound secret stays
+ * marker-packed, so the runtime still reads it as `Redacted`.
+ */
+export const placeLocalLambdaEnvironment = (
+  environment: Record<string, string>,
+  placement: LocalLambdaPlacement | undefined,
+): Record<string, string> => {
+  if (placement === undefined) return environment;
+  const placed = { ...environment };
+  for (const [key, packed] of Object.entries(placement.environment ?? {})) {
+    const value = unpackEnvValue<string | Redacted.Redacted<string>>(packed)!;
+    const raw = Redacted.isRedacted(value) ? Redacted.value(value) : value;
+    placed[key] = isPackedRedacted(environment[key]) ? packEnvValue(Redacted.make(raw)) : raw;
+  }
+  if (placement.endpoint !== undefined) {
+    placed.AWS_ENDPOINT_URL = placement.endpoint;
+  }
+  if (Object.keys(placement.serviceEndpoints ?? {}).length > 0) {
+    placed[AWS_SERVICE_ENDPOINTS_ENV_VAR] = JSON.stringify(placement.serviceEndpoints);
+  }
+  return placed;
 };
 
 export const FlociFunctionProvider = () =>
@@ -65,7 +105,15 @@ export const FlociFunctionProvider = () =>
     Function,
     flociProvidersUrl(),
     {
-      liveProvider: () => FunctionProvider(),
+      liveProvider: () =>
+        Layer.unwrap(
+          Effect.map(currentAwsSessionConfig, ({ local }) =>
+            FunctionProvider({
+              transformEnvironment: (environment) =>
+                placeLocalLambdaEnvironment(environment, local?.lambda),
+            }),
+          ),
+        ),
       // A FRESH `Assets` instance: its cached bucket lookup must resolve
       // against the emulator (auto-bootstrapped there) and can never share a
       // cache with the live arm's instance.

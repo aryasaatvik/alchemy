@@ -142,7 +142,12 @@ import * as LakeFormation from "./LakeFormation/index.ts";
 import * as Lambda from "./Lambda/index.ts";
 import * as LexV2 from "./LexV2/index.ts";
 import * as LicenseManager from "./LicenseManager/index.ts";
-import { flociDual, flociServices } from "./Local/FlociServices.ts";
+import {
+  awsSessionConfig,
+  flociDual,
+  flociServices,
+  type LocalProfile,
+} from "./Local/FlociServices.ts";
 import { captureAwsEnvironment, pinCollectionEnvironment } from "./Local/ProviderContext.ts";
 import * as Location from "./Location/index.ts";
 import * as Logs from "./Logs/index.ts";
@@ -231,6 +236,27 @@ import * as XRay from "./XRay/index.ts";
 
 export class Providers extends Provider.ProviderCollection<Providers>()("AWS") {}
 
+/** Options for {@link providers}. */
+export interface ProvidersOptions {
+  /**
+   * Route individual AWS services to their own endpoints, keyed by SDK
+   * service ID (`"SESv2"`, `"Service Quotas"`; matched case- and
+   * punctuation-insensitively). Applies to every provider, the stack
+   * program, and — in a dev run — the local emulator context, where
+   * services without an entry keep the emulator endpoint.
+   *
+   * @example
+   * ```ts
+   * AWS.providers({
+   *   serviceEndpoints: { SES: "http://127.0.0.1:8800/ses" },
+   * });
+   * ```
+   */
+  readonly serviceEndpoints?: Endpoint.ServiceEndpoints;
+  /** Caller-selected emulator identity, endpoint, and Lambda placement. */
+  readonly local?: LocalProfile;
+}
+
 /**
  * Every AWS provider, pinned to one AWS environment (account, region and
  * credentials).
@@ -264,7 +290,7 @@ export class Providers extends Provider.ProviderCollection<Providers>()("AWS") {
  * );
  * ```
  */
-export const providers = () =>
+export const providers = (options: ProvidersOptions = {}) =>
   Layer.effect(
     Providers,
     // Providers are PINNED to the environment they are registered with (the
@@ -2231,6 +2257,11 @@ export const providers = () =>
     Layer.provideMerge(Layer.fresh(Region.fromEnvironment)),
     Layer.provideMerge(Layer.fresh(Credentials.fromEnvironment)),
     Layer.provideMerge(Layer.fresh(Endpoint.fromEnvironment)),
+    Layer.provideMerge(
+      options.serviceEndpoints && Object.keys(options.serviceEndpoints).length > 0
+        ? Endpoint.services(options.serviceEndpoints)
+        : Layer.empty,
+    ),
     Layer.provideMerge(providedOrDefault()),
     Layer.provideMerge(AwsAuth),
     Layer.provideMerge(CredentialsStoreLive),
@@ -2254,11 +2285,15 @@ export const providers = () =>
     // resources stay live through the per-resource binding routing.
     (base) =>
       Layer.unwrap(
-        Effect.gen(function* () {
-          const mode = yield* defaultProviderMode;
-          return mode === "local" ? Layer.merge(base, flociServices()) : base;
-        }),
+        defaultProviderMode.pipe(
+          Effect.map((mode) => (mode === "local" ? Layer.merge(base, flociServices()) : base)),
+        ),
       ),
+    Layer.provideMerge(
+      options.local === undefined && options.serviceEndpoints === undefined
+        ? Layer.empty
+        : awsSessionConfig(options),
+    ),
     Layer.orDie,
   );
 
