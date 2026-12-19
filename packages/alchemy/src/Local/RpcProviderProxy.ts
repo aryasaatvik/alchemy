@@ -6,10 +6,14 @@ import * as Effect from "effect/Effect";
 import * as HttpBody from "effect/http/HttpBody";
 import * as HttpClient from "effect/http/HttpClient";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import { AlchemyContext } from "../AlchemyContext.ts";
 import type { ProviderService } from "../Provider.ts";
 import type { ResourceLike } from "../Resource.ts";
 import { Stack } from "../Stack.ts";
+import { moduleExtension } from "../Util/Node.ts";
+import { sha256 } from "../Util/sha256.ts";
+import { ProviderSessionConfig } from "./ProviderSessionConfig.ts";
 import { unwrapRpcHandlers } from "./RpcSerialization.ts";
 import type { RpcProxyApi, SessionProviderCounts } from "./RpcServer.ts";
 import { encodeSessionEnvironment, SESSION_ENV_PARAM } from "./RpcServerEnvironment.ts";
@@ -80,12 +84,11 @@ export class RpcProviderProxy extends Context.Service<
 
 export const SPAWNER_URL_ENV_KEY = "ALCHEMY_RPC_SPAWNER_URL" as const;
 
-/**
- * The one sidecar entry every RPC-backed provider is served from.
- * Resolve through package exports. The active export conditions select `src/`
- * under Bun or the dev loader and `lib/` in a published Node install.
- */
-export const SIDECAR_ENTRY_URL = import.meta.resolve("alchemy/Local/Sidecar");
+/** The sibling sidecar entry for the current source or compiled installation. */
+export const SIDECAR_ENTRY_URL = new URL(
+  `./Sidecar${moduleExtension(import.meta.url)}`,
+  import.meta.url,
+).href;
 
 interface ClientSession {
   readonly rpc: RpcStub<RpcProxyApi>;
@@ -104,12 +107,20 @@ interface SessionEntry {
   closed: boolean;
 }
 
+/** Keep the local lookup key free of the provider environment's secret values. */
+export const sessionCacheKey = (kind: "dev" | "test", environment: string) =>
+  sha256(environment).pipe(Effect.map((digest) => `${kind}:${digest}`));
+
 const make = Effect.fn(function* (spawnerUrl: string) {
   const client = yield* HttpClient.HttpClient;
 
   const getSession = Effect.fn(
     function* (sessionEnv: string) {
-      const payload: RpcSpawnPayload = { serverEntryUrl: SIDECAR_ENTRY_URL };
+      // Resolve using the host's package export conditions only when spawning.
+      // A Worker can load this module without supporting import.meta.resolve.
+      const payload: RpcSpawnPayload = {
+        serverEntryUrl: import.meta.resolve("alchemy/Local/Sidecar"),
+      };
       const response = yield* client.post(spawnerUrl, {
         body: yield* HttpBody.json(payload),
       });
@@ -211,12 +222,21 @@ const make = Effect.fn(function* (spawnerUrl: string) {
       if (owner?.closed) return yield* Effect.die("Test sidecar handle is closed");
       const alchemyContext = yield* AlchemyContext;
       const stack = yield* Stack;
+      // Provider-group configuration (e.g. AWS's local emulator profile)
+      // rides the session so sidecar-built providers see what the stack
+      // configured. It is part of the session key: stacks configured
+      // differently never share a sidecar provider context.
+      const providers = yield* Effect.serviceOption(ProviderSessionConfig);
       const environment = encodeSessionEnvironment({
         alchemyContext,
         stack: { name: stack.name, stage: stack.stage },
+        ...(Option.isSome(providers) && Object.keys(providers.value).length > 0
+          ? { providers: providers.value }
+          : {}),
       });
       if (owner?.closed) return yield* Effect.die("Test sidecar handle is closed");
-      const key = `${owner === undefined ? "dev" : "test"}:${environment}`;
+      const key = yield* sessionCacheKey(owner === undefined ? "dev" : "test", environment);
+      if (owner?.closed) return yield* Effect.die("Test sidecar handle is closed");
       let entry = sessions.get(key);
       if (entry === undefined) {
         entry = {

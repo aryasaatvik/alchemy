@@ -36,6 +36,7 @@ export const applyStatusColor = (status: ApplyStatus | "no change"): string | un
     case "no change":
     case "pending":
     case "skipped":
+    case "interrupted":
       return theme.color.muted;
     case "attaching":
     case "post-attach":
@@ -77,6 +78,7 @@ export const isTerminalStatus = (status: ApplyStatus): boolean =>
   status === "replaced" ||
   status === "ran" ||
   status === "skipped" ||
+  status === "interrupted" ||
   status === "fail";
 
 export const isInProgress = (status: ApplyStatus): boolean =>
