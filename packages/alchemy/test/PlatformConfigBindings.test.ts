@@ -102,6 +102,7 @@ test.provider(
         ),
       ),
     ),
+  { tags: ["unit"] },
 );
 
 // A deployed host's runtime context answers from its raw environment through
@@ -128,43 +129,46 @@ const RuntimeConfigHost: Platform<ConfigHost, never, {}, BaseRuntimeContext> = P
   },
 );
 
-test.provider("a JSON-valued variable reads as its string at runtime", (stack) =>
-  Effect.gen(function* () {
-    yield* stack.deploy(
-      RuntimeConfigHost(
-        "RuntimeConfigHost",
-        {},
-        Effect.gen(function* () {
-          expect(yield* Config.String("ALCHEMY_TEST_JSON_CONFIG")).toBe(
-            runtimeEnv.ALCHEMY_TEST_JSON_CONFIG,
-          );
-          expect(
-            yield* Config.schema(
-              Schema.fromJsonString(Schema.Struct({ ses: Schema.String })),
-              "ALCHEMY_TEST_JSON_CONFIG",
-            ),
-          ).toEqual({ ses: "http://ses.local" });
-          for (const key of [
-            "ALCHEMY_TEST_FALSE_CONFIG",
-            "ALCHEMY_TEST_ZERO_CONFIG",
-            "ALCHEMY_TEST_NULL_CONFIG",
-            "ALCHEMY_TEST_EMPTY_CONFIG",
-          ]) {
-            expect(yield* Config.String(key)).toBe(runtimeEnv[key]);
-          }
-          return {};
-        }),
-      ),
-    );
-  }).pipe(
-    Effect.provide(
-      ConfigProvider.layer(
-        runtimeConfigProvider(
-          ConfigProvider.fromEnv({ env: runtimeEnv, preserveEmptyStrings: true }),
+test.provider(
+  "a JSON-valued variable reads as its string at runtime",
+  (stack) =>
+    Effect.gen(function* () {
+      yield* stack.deploy(
+        RuntimeConfigHost(
+          "RuntimeConfigHost",
+          {},
+          Effect.gen(function* () {
+            expect(yield* Config.String("ALCHEMY_TEST_JSON_CONFIG")).toBe(
+              runtimeEnv.ALCHEMY_TEST_JSON_CONFIG,
+            );
+            expect(
+              yield* Config.schema(
+                Schema.fromJsonString(Schema.Struct({ ses: Schema.String })),
+                "ALCHEMY_TEST_JSON_CONFIG",
+              ),
+            ).toEqual({ ses: "http://ses.local" });
+            for (const key of [
+              "ALCHEMY_TEST_FALSE_CONFIG",
+              "ALCHEMY_TEST_ZERO_CONFIG",
+              "ALCHEMY_TEST_NULL_CONFIG",
+              "ALCHEMY_TEST_EMPTY_CONFIG",
+            ]) {
+              expect(yield* Config.String(key)).toBe(runtimeEnv[key]);
+            }
+            return {};
+          }),
+        ),
+      );
+    }).pipe(
+      Effect.provide(
+        ConfigProvider.layer(
+          runtimeConfigProvider(
+            ConfigProvider.fromEnv({ env: runtimeEnv, preserveEmptyStrings: true }),
+          ),
         ),
       ),
     ),
-  ),
+  { tags: ["unit"] },
 );
 
 test.provider(
@@ -198,6 +202,7 @@ test.provider(
         ),
       ),
     ),
+  { tags: ["unit"] },
 );
 
 class SharedBinding extends Context.Service<SharedBinding, { host: string }>()(
@@ -210,25 +215,28 @@ const hostInit = (shared: Layer.Layer<SharedBinding>) =>
     return {};
   }).pipe(Effect.provide(shared));
 
-test.provider("a shared init layer builds separately for each plan host", (stack) =>
-  Effect.gen(function* () {
-    const builtFor: string[] = [];
-    const shared = Layer.effect(
-      SharedBinding,
-      Effect.gen(function* () {
-        const host = yield* CurrentRuntimeContext;
-        builtFor.push(host!.id);
-        return { host: host!.id };
-      }),
-    );
-    yield* stack.deploy(
-      Effect.gen(function* () {
-        yield* ConfigHost("First", {}, hostInit(shared));
-        yield* ConfigHost("Second", {}, hostInit(shared));
-      }),
-    );
-    expect(builtFor).toEqual(["First", "Second"]);
-  }),
+test.provider(
+  "a shared init layer builds separately for each plan host",
+  (stack) =>
+    Effect.gen(function* () {
+      const builtFor: string[] = [];
+      const shared = Layer.effect(
+        SharedBinding,
+        Effect.gen(function* () {
+          const host = yield* CurrentRuntimeContext;
+          builtFor.push(host!.id);
+          return { host: host!.id };
+        }),
+      );
+      yield* stack.deploy(
+        Effect.gen(function* () {
+          yield* ConfigHost("First", {}, hostInit(shared));
+          yield* ConfigHost("Second", {}, hostInit(shared));
+        }),
+      );
+      expect(builtFor).toEqual(["First", "Second"]);
+    }),
+  { tags: ["unit"] },
 );
 
 test.provider(
@@ -280,6 +288,7 @@ test.provider(
       ),
       Effect.scoped,
     ),
+  { tags: ["unit"] },
 );
 
 for (const runtime of [false, true]) {
@@ -390,45 +399,52 @@ for (const runtime of [false, true]) {
         ),
         Effect.scoped,
       ),
+    { tags: ["unit"] },
   );
 }
 
-test.provider("host services remain available to each host's init", (stack) =>
-  Effect.gen(function* () {
-    const observed: string[] = [];
-    const init = Effect.gen(function* () {
-      observed.push(yield* HostService);
-      return {};
-    });
-    yield* stack.deploy(
-      Effect.gen(function* () {
-        yield* ConfigHost("First", {}, init);
-        yield* ConfigHost("Second", {}, init);
-      }),
-    );
-    expect(observed).toEqual(["First", "Second"]);
-  }),
+test.provider(
+  "host services remain available to each host's init",
+  (stack) =>
+    Effect.gen(function* () {
+      const observed: string[] = [];
+      const init = Effect.gen(function* () {
+        observed.push(yield* HostService);
+        return {};
+      });
+      yield* stack.deploy(
+        Effect.gen(function* () {
+          yield* ConfigHost("First", {}, init);
+          yield* ConfigHost("Second", {}, init);
+        }),
+      );
+      expect(observed).toEqual(["First", "Second"]);
+    }),
+  { tags: ["unit"] },
 );
 
 class EmbeddedConfig extends Context.Service<EmbeddedConfig, string>()("Test.EmbeddedConfig") {}
 
-test.provider("a tagged host can receive app configuration from its caller", (stack) =>
-  Effect.gen(function* () {
-    let observed: string | undefined;
-    class TaggedHost extends ConfigHost<TaggedHost>()(
-      "TaggedConfigHost",
-      {},
-      Effect.gen(function* () {
-        observed = yield* EmbeddedConfig;
-        return {};
-      }),
-    ) {}
+test.provider(
+  "a tagged host can receive app configuration from its caller",
+  (stack) =>
+    Effect.gen(function* () {
+      let observed: string | undefined;
+      class TaggedHost extends ConfigHost<TaggedHost>()(
+        "TaggedConfigHost",
+        {},
+        Effect.gen(function* () {
+          observed = yield* EmbeddedConfig;
+          return {};
+        }),
+      ) {}
 
-    type RequiresEmbeddedConfig =
-      EmbeddedConfig extends Effect.Services<typeof TaggedHost> ? true : false;
-    const requiresEmbeddedConfig: RequiresEmbeddedConfig = true;
-    expect(requiresEmbeddedConfig).toBe(true);
-    yield* stack.deploy(TaggedHost.pipe(Effect.provideService(EmbeddedConfig, "embedded")));
-    expect(observed).toBe("embedded");
-  }),
+      type RequiresEmbeddedConfig =
+        EmbeddedConfig extends Effect.Services<typeof TaggedHost> ? true : false;
+      const requiresEmbeddedConfig: RequiresEmbeddedConfig = true;
+      expect(requiresEmbeddedConfig).toBe(true);
+      yield* stack.deploy(TaggedHost.pipe(Effect.provideService(EmbeddedConfig, "embedded")));
+      expect(observed).toBe("embedded");
+    }),
+  { tags: ["unit"] },
 );
