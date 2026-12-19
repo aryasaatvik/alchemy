@@ -1,7 +1,7 @@
 import * as AWSBindings from "@alchemy.run/aws/AWSBindings";
 import { describe, expect, test } from "@alchemy.run/test";
 import { Credentials } from "@distilled.cloud/aws/Credentials";
-import { Endpoint, ServiceEndpoint } from "@distilled.cloud/aws/Endpoint";
+import { Endpoint } from "@distilled.cloud/aws/Endpoint";
 import { Region } from "@distilled.cloud/aws/Region";
 import { Retry } from "@distilled.cloud/aws/Retry";
 import * as S3 from "@distilled.cloud/aws/s3";
@@ -73,15 +73,9 @@ const initialize = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
   effect.pipe(Effect.provideService(InitializationState, "initialization-only"), Effect.scoped);
 
 describe("AWS binding operation lifetime", { tags: ["unit", "provider:aws", "local"] }, () => {
-  for (const [name, endpoint, serviceEndpoint, origin] of [
-    [
-      "explicit endpoint",
-      "http://explicit.test/base",
-      "http://service.test",
-      "http://explicit.test",
-    ],
-    ["service endpoint", undefined, "http://service.test", "http://service.test"],
-    ["AWS endpoint", undefined, undefined, "https://artifacts.s3.eu-west-1.amazonaws.com"],
+  for (const [name, endpoint, origin] of [
+    ["explicit endpoint", "http://explicit.test/base", "http://explicit.test"],
+    ["AWS endpoint", undefined, "https://artifacts.s3.eu-west-1.amazonaws.com"],
   ] as const) {
     test(`retains ${name} and cloud authority after the initialization scope closes`, async () => {
       let requests = 0;
@@ -115,7 +109,6 @@ describe("AWS binding operation lifetime", { tags: ["unit", "provider:aws", "loc
                 Effect.orDie,
               ),
             ),
-            Effect.provideService(ServiceEndpoint, { resolve: () => serviceEndpoint }),
             Effect.provideService(
               ConfigProvider.ConfigProvider,
               ConfigProvider.fromUnknown({

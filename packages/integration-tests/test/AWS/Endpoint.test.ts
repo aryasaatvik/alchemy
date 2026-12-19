@@ -1,12 +1,10 @@
 import * as AWS from "@alchemy.run/aws";
-import * as AwsEndpoint from "@alchemy.run/aws/Endpoint";
 import {
   AWS_ENDPOINT_URL,
   AWS_SERVICE_ENDPOINTS,
   AWS_SERVICE_ENDPOINTS_ENV_VAR,
   AWSEnvironment,
 } from "@alchemy.run/aws/Environment";
-import { captureAwsEnvironment } from "@alchemy.run/aws/Local/ProviderContext";
 import { describe, expect, it } from "@alchemy.run/test";
 import { Endpoint } from "@distilled.cloud/aws";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -14,18 +12,51 @@ import { AlchemyContext } from "alchemy/AlchemyContext";
 import { ArtifactStore, createArtifactStore } from "alchemy/Artifacts";
 import { AuthProviders } from "alchemy/Auth/AuthProvider";
 import { ProfileStoreLive } from "alchemy/Auth/Profile";
+import { findProvider } from "alchemy/Provider";
 import { Stack } from "alchemy/Stack";
 import { Stage } from "alchemy/Stage";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Context from "effect/Context";
 import { layerWebCrypto } from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
-import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
+import * as Redacted from "effect/Redacted";
 import * as Result from "effect/Result";
 
-const stackServices = (dev: boolean, config: Record<string, string> = {}) =>
+const local = {
+  accountId: "100000000042",
+  region: "eu-west-1",
+  endpoint: "http://floci.test:4566",
+};
+const sesEndpoint = "http://mail.test:8800/ses";
+
+const offlineClient = (requests: string[]) =>
+  HttpClient.make((request, url) =>
+    Effect.sync(() => {
+      requests.push(`${request.method} ${url.href}`);
+      if (request.headers["x-amz-target"] === "AmazonSQS.ListQueues") {
+        return HttpClientResponse.fromWeb(request, Response.json({ QueueUrls: [] }));
+      }
+      if (request.method === "GET" && url.pathname.endsWith("/v2/email/account")) {
+        return HttpClientResponse.fromWeb(request, Response.json({ SendingEnabled: true }));
+      }
+      if (request.headers["content-type"]?.startsWith("application/x-www-form-urlencoded")) {
+        return HttpClientResponse.fromWeb(
+          request,
+          new Response(
+            "<ListReceiptRuleSetsResponse><ListReceiptRuleSetsResult>" +
+              "<RuleSets><member><Name>inbound</Name></member></RuleSets>" +
+              "</ListReceiptRuleSetsResult></ListReceiptRuleSetsResponse>",
+          ),
+        );
+      }
+      throw new Error(`Unexpected AWS request: ${request.method} ${url.href}`);
+    }),
+  );
+
+const stackServices = (dev: boolean, requests: string[] = []) =>
   Layer.mergeAll(
     Layer.succeed(AuthProviders, {}),
     Layer.sync(ArtifactStore, createArtifactStore),
@@ -42,133 +73,85 @@ const stackServices = (dev: boolean, config: Record<string, string> = {}) =>
       adopt: false,
       dotAlchemy: ".alchemy",
     }),
-    ConfigProvider.layer(ConfigProvider.fromUnknown(config)),
+    Layer.succeed(
+      AWSEnvironment,
+      Effect.succeed({
+        accountId: "123456789012",
+        region: "us-east-1",
+        credentials: Effect.succeed({
+          accessKeyId: Redacted.make("offline"),
+          secretAccessKey: Redacted.make("offline"),
+          sessionToken: undefined,
+          region: "us-east-1",
+        }),
+      }),
+    ),
+    Layer.succeed(HttpClient.HttpClient, offlineClient(requests)),
+    ConfigProvider.layer(ConfigProvider.fromUnknown({ ALCHEMY_DEV: "1" })),
     ProfileStoreLive,
-  ).pipe(
-    Layer.provideMerge(Layer.mergeAll(NodeServices.layer, FetchHttpClient.layer, layerWebCrypto)),
-  );
+  ).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, layerWebCrypto)));
 
 const runtimeEnv = (env: Record<string, string>) =>
   Effect.provideService(ConfigProvider.ConfigProvider, ConfigProvider.fromEnv({ env }));
 
 describe("AWS service endpoints", { tags: ["unit", "provider:aws"] }, () => {
-  it("matches SDK service IDs case- and punctuation-insensitively", () => {
-    const resolver = AwsEndpoint.serviceEndpointResolver(
-      { sesv2: "http://ses.local", "Service Quotas": "http://quotas.local" },
-      "http://gateway.local",
-    );
-    expect(resolver.resolve("SESv2")).toBe("http://ses.local");
-    expect(resolver.resolve("Service Quotas")).toBe("http://quotas.local");
-    expect(resolver.resolve("service_quotas")).toBe("http://quotas.local");
-    expect(resolver.resolve("S3")).toBe("http://gateway.local");
-    expect(
-      AwsEndpoint.serviceEndpointResolver({ SES: "http://ses.local" }).resolve("S3"),
-    ).toBeUndefined();
-  });
-
-  it.effect("routes configured services and leaves the rest to AWS", () =>
+  it.effect("scopes both SES APIs to the local mail endpoint and defaults to the gateway", () =>
     Effect.gen(function* () {
-      expect(yield* Endpoint.resolve("SESv2")).toBe("http://ses.local");
-      expect(yield* Endpoint.resolve("SES")).toBe("http://ses.local");
-      expect(yield* Endpoint.resolve("S3")).toBeUndefined();
-    }).pipe(
-      Effect.provide(
-        AWS.providers({
-          serviceEndpoints: {
-            ses: "http://ses.local",
-            SESv2: "http://ses.local",
-          },
-        }),
-      ),
-      // A provided cloud environment keeps the test off any profile.
-      Effect.provideService(
-        AWSEnvironment,
-        Effect.succeed({
-          accountId: "123456789012",
-          region: "us-east-1",
-          credentials: Effect.die("offline test must not resolve credentials"),
-        }),
-      ),
-      Effect.provide(stackServices(false)),
-    ),
-  );
+      for (const [profile, mail] of [
+        [{ ...local, sesEndpoint }, sesEndpoint],
+        [local, local.endpoint],
+      ] as const) {
+        const requests: string[] = [];
+        yield* Effect.gen(function* () {
+          expect(yield* AWSEnvironment.current).toMatchObject({ ...local, emulator: true });
+          const rules = yield* findProvider(AWS.SES.ReceiptRuleSet);
+          const account = yield* findProvider(AWS.SES.AccountSettings);
+          const queues = yield* findProvider(AWS.SQS.Queue);
+          expect(yield* rules.list()).toEqual([{ ruleSetName: "inbound" }]);
+          expect(yield* account.list()).toMatchObject([{ sendingEnabled: true }]);
+          yield* queues.list();
 
-  it.effect("pins the registration-time service endpoints on providers", () =>
-    Effect.gen(function* () {
-      const captured = yield* captureAwsEnvironment.pipe(
-        Effect.provide(AwsEndpoint.services({ SES: "http://pinned.local" })),
-      );
-      const resolved = yield* Endpoint.resolve("SES").pipe(
-        Effect.provide(captured),
-        Effect.provide(AwsEndpoint.services({ SES: "http://ambient.local" })),
-      );
-      expect(resolved).toBe("http://pinned.local");
-
-      const unpinned = yield* captureAwsEnvironment;
-      const none = yield* Endpoint.resolve("SES").pipe(
-        Effect.provide(unpinned),
-        Effect.provide(AwsEndpoint.services({ SES: "http://ambient.local" })),
-      );
-      expect(none).toBeUndefined();
+          // A remote resource in the same dev stack still uses the live AWS environment.
+          const remote = yield* findProvider(AWS.SES.AccountSettings, "live");
+          yield* remote.list();
+        }).pipe(
+          Effect.provide(AWS.providers({ local: profile })),
+          Effect.provide(stackServices(true, requests)),
+        );
+        expect(requests).toEqual([
+          `POST ${mail}/`,
+          `GET ${mail}/v2/email/account`,
+          `POST ${local.endpoint}/`,
+          "GET https://email.us-east-1.amazonaws.com/v2/email/account",
+        ]);
+      }
     }),
   );
 
-  it.effect("only the local provider mode activates the emulator", () =>
+  it.effect("ignores local endpoints on deploy even when ALCHEMY_DEV is set", () =>
     Effect.gen(function* () {
-      const local = {
-        accountId: "100000000042",
-        region: "eu-west-1",
-        endpoint: "http://localhost:4566",
-      };
-      const ses = "http://127.0.0.1:8800/ses";
+      const requests: string[] = [];
       yield* Effect.gen(function* () {
-        expect(yield* AWSEnvironment.current).toMatchObject({ ...local, emulator: true });
-        expect(yield* Endpoint.resolve("SESv2")).toBe(ses);
-        expect(yield* Endpoint.resolve("S3")).toBe(local.endpoint);
+        expect((yield* AWSEnvironment.current).accountId).toBe("123456789012");
+        const account = yield* findProvider(AWS.SES.AccountSettings);
+        yield* account.list();
       }).pipe(
-        Effect.provide(AWS.providers({ local, serviceEndpoints: { sesv2: ses } })),
-        Effect.provide(stackServices(true)),
+        Effect.provide(AWS.providers({ local: { ...local, sesEndpoint } })),
+        Effect.provide(stackServices(false, requests)),
       );
-
-      for (const options of [undefined, { local: {}, serviceEndpoints: {} }, { local }]) {
-        yield* Effect.gen(function* () {
-          expect((yield* AWSEnvironment.current).accountId).toBe("123456789012");
-          expect(yield* Effect.serviceOption(Endpoint.ServiceEndpoint)).toEqual(Option.none());
-          expect(yield* Endpoint.resolve("SESv2")).toBeUndefined();
-        }).pipe(
-          Effect.provide(AWS.providers(options)),
-          Effect.provideService(
-            AWSEnvironment,
-            Effect.succeed({
-              accountId: "123456789012",
-              region: "us-east-1",
-              credentials: Effect.die("production endpoint fixture must remain offline"),
-            }),
-          ),
-          Effect.provide(stackServices(false, { ALCHEMY_DEV: "1" })),
-        );
-      }
+      expect(requests).toEqual(["GET https://email.us-east-1.amazonaws.com/v2/email/account"]);
     }),
   );
 
   it.effect("memoizes a configured production provider layer within the same scope", () =>
     Effect.gen(function* () {
-      const providers = AWS.providers({ local: {}, serviceEndpoints: {} });
+      const providers = AWS.providers({ local: { ...local, sesEndpoint } });
       const memoMap = Layer.makeMemoMapUnsafe();
       const scope = yield* Effect.scope;
       const first = yield* Layer.buildWithMemoMap(providers, memoMap, scope);
       const second = yield* Layer.buildWithMemoMap(providers, memoMap, scope);
       expect(Context.get(first, AWS.Providers)).toBe(Context.get(second, AWS.Providers));
     }).pipe(Effect.provide(stackServices(false))),
-  );
-
-  it.effect("an explicit operation endpoint wins over the service map", () =>
-    Effect.gen(function* () {
-      expect(yield* Endpoint.resolve("SES")).toBe("http://explicit.local");
-    }).pipe(
-      Effect.provide(AwsEndpoint.of("http://explicit.local")),
-      Effect.provide(AwsEndpoint.services({ SES: "http://ses.local" })),
-    ),
   );
 });
 
@@ -198,12 +181,11 @@ describe("AWS runtime endpoint config", { tags: ["unit", "provider:aws"] }, () =
     }).pipe(runtimeEnv({})),
   );
 
-  it.effect("routes runtime SDK calls with the sandbox endpoint as fallback", () =>
+  it.effect("keeps application service endpoints separate from the runtime SDK gateway", () =>
     Effect.gen(function* () {
-      expect(yield* Endpoint.resolve("SESv2")).toBe("http://ses.local");
-      expect(yield* Endpoint.resolve("S3")).toBe("http://gateway.local");
+      expect(yield* yield* Endpoint.Endpoint).toBe("http://gateway.local");
     }).pipe(
-      Effect.provide(AwsEndpoint.fromRuntimeEnv),
+      Effect.provide(Endpoint.fromEnv()),
       runtimeEnv({
         AWS_ENDPOINT_URL: "http://gateway.local",
         [AWS_SERVICE_ENDPOINTS_ENV_VAR]: '{"sesv2":"http://ses.local"}',

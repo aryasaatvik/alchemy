@@ -1,7 +1,7 @@
 /** @effect-diagnostics anyUnknownInErrorContext:off */
 
-import { Endpoint as AwsEndpoint } from "@distilled.cloud/aws";
 import { Credentials } from "@distilled.cloud/aws/Credentials";
+import * as Endpoint from "@distilled.cloud/aws/Endpoint";
 import type { RegionName } from "@distilled.cloud/aws/Region";
 import * as ProviderLayer from "alchemy/Local/ProviderLayer";
 import * as ProviderSessionConfig from "alchemy/Local/ProviderSessionConfig";
@@ -13,8 +13,6 @@ import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import { DEFAULT_LOCAL_ENDPOINT, LOCAL_ACCOUNT_ID } from "../AuthProvider.ts";
-import * as Endpoint from "../Endpoint.ts";
-import type { ServiceEndpoints } from "../Endpoint.ts";
 import { AWSEnvironment } from "../Environment.ts";
 import * as Region from "../Region.ts";
 import * as Floci from "./Floci.ts";
@@ -56,6 +54,8 @@ export interface LocalProfile {
    * @default "http://localhost:4566"
    */
   readonly endpoint?: string;
+  /** Optional endpoint shared by local SES and SESv2 resource providers. */
+  readonly sesEndpoint?: string;
   /** How local Lambda functions reach their dependencies from the container. */
   readonly lambda?: LocalLambdaPlacement;
 }
@@ -74,7 +74,7 @@ export interface LocalLambdaPlacement {
    * `ALCHEMY_AWS_SERVICE_ENDPOINTS` (read at runtime with
    * `AWS_SERVICE_ENDPOINTS`).
    */
-  readonly serviceEndpoints?: ServiceEndpoints;
+  readonly serviceEndpoints?: Readonly<Record<string, string>>;
   /**
    * Environment variables to override. A value replacing a secret
    * (Config-bound or `Redacted`) stays secret at runtime. Applied before
@@ -96,7 +96,6 @@ export interface AwsSessionConfig {
       readonly environment?: Readonly<Record<string, string>>;
     };
   };
-  readonly serviceEndpoints?: ServiceEndpoints;
 }
 
 export const AWS_SESSION_NAMESPACE = "AWS";
@@ -110,6 +109,7 @@ const AwsSessionConfigSchema = Schema.Struct({
       accountId: Schema.optional(NonEmptyString),
       region: Schema.optional(NonEmptyString),
       endpoint: Schema.optional(NonEmptyString),
+      sesEndpoint: Schema.optional(NonEmptyString),
       lambda: Schema.optional(
         Schema.Struct({
           endpoint: Schema.optional(NonEmptyString),
@@ -119,14 +119,10 @@ const AwsSessionConfigSchema = Schema.Struct({
       ),
     }),
   ),
-  serviceEndpoints: Schema.optional(Endpoints),
 });
 
 /** Place the AWS entry in the {@link ProviderSessionConfig}. */
-export const awsSessionConfig = (options: {
-  readonly local?: LocalProfile;
-  readonly serviceEndpoints?: ServiceEndpoints;
-}) => {
+export const awsSessionConfig = (options: { readonly local?: LocalProfile }) => {
   const { lambda, ...profile } = options.local ?? {};
   const environment = lambda?.environment;
   const config: AwsSessionConfig = {
@@ -151,7 +147,6 @@ export const awsSessionConfig = (options: {
                           ),
                   },
           },
-    serviceEndpoints: options.serviceEndpoints,
   };
   return ProviderSessionConfig.layer(AWS_SESSION_NAMESPACE, config);
 };
@@ -187,15 +182,7 @@ const makeFlociServices = (config: AwsSessionConfig): Layer.Layer<any, FlociErro
   };
   const credentials = Effect.succeed(resolved);
   return Layer.mergeAll(
-    // Pin every distilled SDK call made by a wrapped lifecycle method to the
-    // emulator gateway with the profile's credentials in its region. Every
-    // service goes to the gateway except those `serviceEndpoints` routes
-    // elsewhere; `Endpoint` is cleared so that routing is consulted.
-    Layer.succeed(AwsEndpoint.Endpoint, Effect.undefined),
-    Layer.succeed(
-      AwsEndpoint.ServiceEndpoint,
-      Endpoint.serviceEndpointResolver(config.serviceEndpoints, endpoint),
-    ),
+    Endpoint.of(endpoint),
     Region.of(region),
     Layer.succeed(Credentials, credentials),
     // Providers read `AWSEnvironment.current` inside lifecycle operations to
@@ -229,7 +216,7 @@ const flociServicesLayer = Layer.unwrap(Effect.map(currentAwsSessionConfig, make
 /**
  * The floci-scoped override context for local-mode AWS providers: the
  * emulator endpoint, credentials, region and {@link AWSEnvironment} of the
- * stack's {@link LocalProfile} and service endpoints, read from the ambient
+ * stack's {@link LocalProfile}, read from the ambient
  * {@link ProviderSessionConfig} (the defaults when none is set). Built only
  * when a local-mode provider is actually demanded.
  */
@@ -238,8 +225,7 @@ export const flociServices = (): Layer.Layer<any, FlociError, never> => flociSer
 /**
  * Registers an AWS resource provider with both a **live** and a **local**
  * (floci-emulated) implementation via `ProviderLayer.dual`. The local
- * variant is the SAME live provider code with every lifecycle method
- * endpoint-wrapped to the floci emulator ({@link flociServices}), so
+ * variant scopes the same lifecycle methods to the selected data plane, so
  * `alchemy dev` routes the resource to the emulator while `alchemy deploy`
  * (and `Alchemy.remote()` in dev) keeps hitting the real cloud.
  *
@@ -249,17 +235,32 @@ export const flociServices = (): Layer.Layer<any, FlociError, never> => flociSer
  * flociDual(S3.Bucket, () => S3.BucketProvider()),
  * ```
  */
-export const flociDual = <R extends ResourceLike, ROut, E, RIn>(
-  cls: ResourceClassLike<R> | Platform<R, any, any, any, any> | { Type: R["Type"] },
-  live: () => Layer.Layer<ROut, E, RIn>,
-) =>
-  ProviderLayer.dual(cls, {
-    live,
-    // The emulator forgets everything when its container restarts, so a
-    // resource local state records may be gone: recreate it (#2724).
-    local: () => provideProviderContext(live(), flociServices(), recreateMissing),
-    // Registered as the resource's local data plane so deploy-time binding
-    // clients (Action bodies, plan-time `execute`) route their API calls to
-    // the emulator whenever the bound resource resolves to local mode.
-    dataPlane: flociServices,
-  });
+const registerDual =
+  (dataPlane: typeof flociServices) =>
+  <R extends ResourceLike, ROut, E, RIn>(
+    cls: ResourceClassLike<R> | Platform<R, any, any, any, any> | { Type: R["Type"] },
+    live: () => Layer.Layer<ROut, E, RIn>,
+  ) =>
+    ProviderLayer.dual(cls, {
+      live,
+      // The emulator forgets everything when its container restarts, so a
+      // resource local state records may be gone: recreate it (#2724).
+      local: () => provideProviderContext(live(), dataPlane(), recreateMissing),
+      // Registered as the resource's local data plane so deploy-time binding
+      // clients (Action bodies, plan-time `execute`) route their API calls to
+      // the emulator whenever the bound resource resolves to local mode.
+      dataPlane,
+    });
+
+export const flociDual = registerDual(flociServices);
+
+// SES and SESv2 share one emulator. Scope the override to those providers,
+// including their binding clients, leaving ambient SDK calls on the gateway.
+const sesServices = Layer.unwrap(
+  Effect.map(currentAwsSessionConfig, ({ local }) =>
+    local?.sesEndpoint === undefined
+      ? flociServices()
+      : Layer.merge(flociServices(), Endpoint.of(local.sesEndpoint)),
+  ),
+);
+export const sesDual = registerDual(() => sesServices);

@@ -312,7 +312,7 @@ console.log(\`Bun resolved \${consumerSubpaths.length} upstream consumer subpath
  */
 const bootstrapConsumer = (): string => `import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import { resolve as resolveEndpoint } from "@distilled.cloud/aws/Endpoint";
+import * as Endpoint from "@distilled.cloud/aws/Endpoint";
 import { AWS_SERVICE_ENDPOINTS, AWSEnvironment } from "@alchemy.run/aws";
 import { Region } from "@distilled.cloud/aws/Region";
 import * as LambdaBootstrap from "@alchemy.run/aws/Bootstrap/Lambda";
@@ -339,13 +339,12 @@ const runtimeContext = {
         const stack = yield* Stack;
         const stage = yield* Stage;
         const region = yield* yield* Region;
-        const endpoint = yield* resolveEndpoint("S3");
-        const sesEndpoint = yield* resolveEndpoint("SESv2");
+        const endpoint = yield* yield* Endpoint.Endpoint;
         const { accountId } = yield* AWSEnvironment.current;
         const endpoints = yield* AWS_SERVICE_ENDPOINTS;
         const { RuntimeContext } = yield* ProcessBootstrap.entrypointTag;
         return async () => ({
-          stack: stack.name, stage, region, endpoint, sesEndpoint, accountId,
+          stack: stack.name, stage, region, endpoint, accountId,
           serviceEndpoints: endpoints, runtimeContextId: RuntimeContext.id,
         });
       }),
@@ -357,7 +356,6 @@ const handler = (await LambdaBootstrap.bootstrap(entrypoint)) as () => Promise<{
   stage: string;
   region: string;
   endpoint: string;
-  sesEndpoint: string;
   accountId: string;
   serviceEndpoints: Record<string, string> | undefined;
   runtimeContextId: string;
@@ -366,7 +364,6 @@ const identity = await handler();
 if (identity.stack !== "samva" || identity.stage !== "production" ||
     identity.region !== "us-east-1" || identity.endpoint !== "http://127.0.0.1:4566" ||
     identity.accountId !== "654654387918" || identity.runtimeContextId !== "SamvaApi" ||
-    identity.sesEndpoint !== serviceEndpoints.SESv2 ||
     JSON.stringify(identity.serviceEndpoints) !== JSON.stringify(serviceEndpoints)) {
   throw new Error(\`packaged Lambda runtime resolved \${JSON.stringify(identity)}\`);
 }
@@ -398,7 +395,7 @@ const [Credentials, Endpoint, S3Endpoint, ServiceQuotas] = await Promise.all([
 if (!Alchemy.Stack || !AWS.Lambda || !Cloudflare.Worker || !CloudflareEnvironment.CloudflareEnvironment || typeof Vite.makeViteSource !== "function" || typeof VitePlugin.vitePlugin !== "function") {
   throw new Error("packed Node runtime surfaces did not load");
 }
-if (Endpoint.ServiceEndpoint !== S3Endpoint.ServiceEndpoint) {
+if (Endpoint.Endpoint !== S3Endpoint.Endpoint) {
   throw new Error("AWS and S3 resolved different endpoint service identities");
 }
 
@@ -421,12 +418,7 @@ try {
   await Effect.runPromise(
     ServiceQuotas.listServices({}).pipe(
       Effect.provide(${checkpointCredentialsLayer()}),
-      Effect.provideService(Endpoint.ServiceEndpoint, {
-        resolve: (service) => {
-          if (service !== "Service Quotas") throw new Error("unexpected SDK service: " + service);
-          return \`http://127.0.0.1:\${address.port}\`;
-        },
-      }),
+      Effect.provide(Endpoint.of(\`http://127.0.0.1:\${address.port}\`)),
       Effect.provide(FetchHttpClient.layer),
     ),
   );
@@ -443,7 +435,7 @@ for (const name of ["aws", "cloudflare", "axiom", "planetscale"]) {
   if (!contributions.some((provider) => provider.name === name))
     throw new Error("Installed provider is not discoverable through Contributions: " + name);
 }
-console.log(\`Node resolved \${consumerSubpaths.length} upstream consumer subpaths and per-service endpoint routing\`);
+console.log(\`Node resolved \${consumerSubpaths.length} upstream consumer subpaths and scoped endpoint routing\`);
 `;
 
 /**
