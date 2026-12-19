@@ -312,6 +312,20 @@ export interface ProviderService<
    * Properties that are always stable across any update.
    */
   stables?: Extract<keyof Res["Attributes"], string>[];
+  /**
+   * Read-only plan-time validation on creates, updates and noops. Fresh
+   * resources have no physical instance or ResourceContext yet. Providers
+   * that need to check fully resolved inputs do so in their lifecycle
+   * methods. The Lambda provider calls `renderFunctionPolicy` during
+   * reconcile before its first IAM write.
+   */
+  validate?(input: {
+    id: string;
+    fqn: string;
+    news: Input<Props<Res>>;
+    bindings: Input<BindingData<Res>>;
+    output: Res["Attributes"] | undefined;
+  }): Effect.Effect<void, ProviderError, Exclude<DiffReq, LifecycleServices>>;
   diff?(input: {
     id: string;
     /**

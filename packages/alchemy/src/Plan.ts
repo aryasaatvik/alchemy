@@ -194,6 +194,9 @@ export interface Delete<R extends ResourceLike = ResourceLike> extends BaseNode<
 
 export interface NoopUpdate<R extends ResourceLike = ResourceLike> extends ApplyNodeBase<R> {
   action: "noop";
+  props: R["Props"];
+  /** Recheck the identity if a fresh upstream output promotes this noop. */
+  deferredAdoption?: { adopt: boolean };
   state: CreatedResourceState | UpdatedResourceState;
 }
 
@@ -1733,6 +1736,10 @@ const makePlan = <A>(
       const { row: persistedRow, renamedFrom, renameMoved } = yield* getPersistedRow(resource);
       let oldState: ResourceState | undefined = persistedRow;
 
+      if (provider.validate) {
+        yield* provider.validate({ id, fqn, news, bindings: newBindings, output: oldState?.attr });
+      }
+
       // Engine-level adoption. When there is no prior state, always
       // consult `provider.read` (if implemented) so the engine — not
       // each lifecycle method — owns the existence/ownership decision.
@@ -1906,9 +1913,10 @@ const makePlan = <A>(
           deferredAdoption:
             (provider.read || provider.observe) &&
             !reusesMigratedFqn &&
-            // A replacement targets a new physical identity, which may belong
-            // to someone else — admit it like a fresh create.
+            // Replacements and promoted noops can resolve to a new physical
+            // identity, which must pass the same admission as a fresh create.
             (node.action === "replace" ||
+              node.action === "noop" ||
               (node.action === "create" &&
                 // Plan reads resolved props itself; without `read`, Apply
                 // admits them through `observe`.
@@ -2247,6 +2255,7 @@ const makePlan = <A>(
       } else {
         return Node<NoopUpdate>({
           action: "noop",
+          props: applyProps,
           state: oldState,
         });
       }

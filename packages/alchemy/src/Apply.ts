@@ -31,7 +31,14 @@ import {
   failCredentialsRequired,
   demandPlanCredentials,
 } from "./Auth/Demand.ts";
-import { deepEqual, havePropsChanged, isResolved, stripEffects, stripUnresolved } from "./Diff.ts";
+import {
+  deepEqual,
+  diffBindings,
+  havePropsChanged,
+  isResolved,
+  stripEffects,
+  stripUnresolved,
+} from "./Diff.ts";
 import { captureEmit, failureMessage, type ApplyEvent, type ApplyStatus } from "./Events.ts";
 import type { Input } from "./Input.ts";
 import { generateInstanceId } from "./InstanceId.ts";
@@ -258,6 +265,53 @@ const observeResolved = Effect.fn(function* (
   return observed;
 });
 
+/** Admit an identity discovered only after an upstream reconciles. */
+const admitResolvedIdentity = Effect.fn(function* (
+  node: AdmissionNode,
+  news: Record<string, any>,
+  fqn: string,
+  logicalId: string,
+  instanceId: string,
+  previous?: any,
+) {
+  if (node.deferredAdoption === undefined) return;
+  const observed = yield* observeResolved(node, news, fqn, logicalId, instanceId, previous);
+  if (observed !== undefined && Unowned.is(observed) && !node.deferredAdoption.adopt) {
+    return yield* new OwnedBySomeoneElse({
+      message:
+        `Cannot converge resource '${fqn}' (${node.resource.Type}): ` +
+        "its final identity exists in the cloud but is not owned by this " +
+        "stack/stage/logical-id. Re-run with `--adopt` (or " +
+        "wrap the effect in `adopt(true)`) to take it over.",
+      resourceType: node.resource.Type,
+      logicalId,
+    });
+  }
+});
+
+const resolveResourceInputs = (node: Apply, outputs: Record<string, unknown>) =>
+  Effect.gen(function* () {
+    const props = yield* Output.evaluate(node.props, outputs);
+    const bindings = excludeDeletedBindings(yield* Output.evaluate(node.bindings, outputs));
+    return { props, bindings };
+  });
+
+const resolveNoopInputs = (node: Apply, outputs: Record<string, unknown>) =>
+  resolveResourceInputs(node, outputs).pipe(
+    Effect.catchTag("MissingSourceError", () => Effect.undefined),
+  );
+
+const hasMovedDependency = (
+  upstreams: ReadonlyArray<string>,
+  prior: Record<string, unknown>,
+  current: Record<string, unknown>,
+) =>
+  upstreams.some(
+    (fqn) =>
+      Object.hasOwn(current, fqn) &&
+      havePropsChanged({ value: prior[fqn] }, { value: current[fqn] }),
+  );
+
 export const apply = <P extends Plan>(
   plan: P,
 ): Effect.Effect<
@@ -266,6 +320,7 @@ export const apply = <P extends Plan>(
   | Output.MissingSourceError
   | StateStoreError
   | DestroyError
+  | OwnedBySomeoneElse
   | CredentialsRequired
   | AuthError
   | NeedsReauth
@@ -354,7 +409,7 @@ export const apply = <P extends Plan>(
       { concurrency: "unbounded" },
     );
 
-    yield* executePlan(
+    const priorOutputs = yield* executePlan(
       plan,
       tracker,
       outputs,
@@ -371,7 +426,17 @@ export const apply = <P extends Plan>(
 
     yield* collectGarbage(plan, reportEvent);
 
-    yield* converge(plan, tracker, outputs, terminalStatuses, reportEvent, state, stackName, stage);
+    yield* converge(
+      plan,
+      tracker,
+      outputs,
+      terminalStatuses,
+      reportEvent,
+      state,
+      stackName,
+      stage,
+      priorOutputs,
+    );
 
     // Cycle members hold their terminal status until `converge` settles
     // it; everything else announced it as it finished.
@@ -475,22 +540,24 @@ const executePlan = Effect.fn(function* (
   // scheduler tracks them together. Each entry gets a single Deferred that
   // signals "my output is available in `tracker`."
   const allNodes: Record<string, Apply | ActionApply> = { ...plan.resources, ...plan.actions };
+  const isActionNode = (node: Apply | ActionApply): node is ActionApply =>
+    "kind" in node && node.kind === "action";
 
-  const ready = Object.fromEntries(
+  const ready: ReadySignals = Object.fromEntries(
     yield* Effect.forEach(Object.keys(allNodes), (fqn) =>
-      Effect.map(Deferred.make<void>(), (d) => [fqn, d] as const),
+      Effect.map(Deferred.make<void, DependencyUnavailable>(), (d) => [fqn, d] as const),
     ),
-  ) as Record<string, Deferred.Deferred<void>>;
+  );
 
   // `readyStable` fires only when a node has reached its TERMINAL output —
   // resources after `reconcile`, tasks after the body completes. Resource
   // precreate stubs do NOT signal `readyStable`, so any consumer that
   // requires stable inputs (e.g. Tasks) waits past the precreate phase.
-  const readyStable = Object.fromEntries(
+  const readyStable: ReadySignals = Object.fromEntries(
     yield* Effect.forEach(Object.keys(allNodes), (fqn) =>
-      Effect.map(Deferred.make<void>(), (d) => [fqn, d] as const),
+      Effect.map(Deferred.make<void, DependencyUnavailable>(), (d) => [fqn, d] as const),
     ),
-  ) as Record<string, Deferred.Deferred<void>>;
+  );
 
   const waitForDeps = (downstreamFqn: string, fqns: string[]) =>
     Effect.forEach(
@@ -503,7 +570,7 @@ const executePlan = Effect.fn(function* (
         // `reconcile` runs, so a downstream waiting on `ready` would proceed
         // (and even finish) even though the upstream's reconcile later
         // failed. Waiting on `readyStable` means the downstream's
-        // `waitForDeps` short-circuits with the upstream's failure cause.
+        // `waitForDeps` short-circuits if the upstream could not finish.
         //
         // Cycle members are the exception: peers in an SCC depend on each
         // other, so they must rendezvous on the early `ready`/precreate
@@ -526,15 +593,54 @@ const executePlan = Effect.fn(function* (
       { concurrency: "unbounded" },
     );
 
-  const failures: LifecycleFailure[] = [];
+  // A resource noop is settled when its output cannot change during this
+  // apply: every upstream is itself settled. Noop cycle members publish
+  // their prior output for the initial rendezvous; convergence revisits
+  // them after upstream outputs settle. Action noops reuse their persisted
+  // output.
+  const settled = new Map<string, boolean>();
+  const isSettled = (fqn: string): boolean => {
+    const node = allNodes[fqn];
+    if (node === undefined) return true;
+    const cached = settled.get(fqn);
+    if (cached !== undefined) return cached;
+    const result =
+      node.action === "noop" &&
+      (isActionNode(node) || plan.cycles.has(fqn) || resourceUpstreamFqns(node).every(isSettled));
+    settled.set(fqn, result);
+    return result;
+  };
+
+  // Outputs as persisted before this apply, overlaid on the live tracker. A
+  // planned noop evaluates its inputs against both to tell whether an
+  // upstream change reached them.
+  const priorOutputs = Object.fromEntries(
+    Object.entries(allNodes).flatMap(([fqn, node]) => {
+      const prior = isActionNode(node)
+        ? node.state?.status === "ran"
+          ? node.state.output
+          : undefined
+        : node.state?.attr;
+      return prior === undefined ? [] : [[fqn, prior] as const];
+    }),
+  );
+  const getPriorOutputs = (): Record<string, unknown> => ({
+    ...outputs,
+    ...priorOutputs,
+  });
+
+  const failures: Cause.Cause<unknown>[] = [];
 
   yield* Effect.forEach(
     Object.entries(allNodes),
-    ([fqn, node]) =>
-      (node as ActionApply).kind === "action"
+    ([fqn, node]) => {
+      const action = isActionNode(node);
+      const definition = action ? node.def : node.resource;
+      const providerMode = action ? undefined : node.mode;
+      const execute = action
         ? executeActionNode(
             fqn,
-            node as ActionApply,
+            node,
             tracker,
             outputs,
             ready,
@@ -545,11 +651,10 @@ const executePlan = Effect.fn(function* (
             stackName,
             stage,
             waitForStableDeps,
-            failures,
           )
         : executeNode(
             fqn,
-            node as Apply,
+            node,
             tracker,
             outputs,
             ready,
@@ -560,34 +665,76 @@ const executePlan = Effect.fn(function* (
             stackName,
             stage,
             (fqns) => waitForDeps(fqn, fqns),
-            failures,
             plan.cycles.get(fqn),
+            (fqns) => fqns.every(isSettled),
+            getPriorOutputs,
+          );
+
+      // Settle each node even if it is interrupted. Dependency signals carry
+      // the origin of the cancellation; only the originating node owns its cause.
+      return Effect.uninterruptibleMask((restore) =>
+        restore(execute).pipe(
+          Effect.catchCause((cause) =>
+            Effect.gen(function* () {
+              const error = Cause.findErrorOption(cause);
+              const dependency =
+                Option.isSome(error) && error.value instanceof DependencyUnavailable
+                  ? error.value
+                  : undefined;
+              const interrupted = dependency !== undefined || Cause.hasInterruptsOnly(cause);
+              if (dependency === undefined) failures.push(cause);
+
+              const unavailable =
+                dependency ??
+                new DependencyUnavailable({
+                  fqn,
+                  failed: !interrupted,
+                });
+
+              yield* reportEvent({
+                type: "apply.resource.status",
+                fqn,
+                id: definition.LogicalId,
+                resourceType: definition.Type,
+                status: interrupted ? "interrupted" : "fail",
+                message: dependency
+                  ? `Cancelled after ${dependency.fqn} ${dependency.failed ? "failed" : "was interrupted"}`
+                  : interrupted
+                    ? "Cancelled"
+                    : failureMessage(cause),
+                providerMode,
+              });
+              yield* Deferred.fail(ready[fqn], unavailable);
+              yield* Deferred.fail(readyStable[fqn], unavailable);
+            }),
           ),
+        ),
+      );
+    },
     { concurrency: "unbounded" },
   );
 
   if (failures.length > 0) {
-    // Aggregate every collected lifecycle failure into a single parallel Cause
-    // so the apply ends with one combined error containing every distinct
-    // failure / defect that occurred across the concurrent fibers.
-    return yield* Effect.failCause(failures.map((f) => f.cause).reduce(Cause.combine));
+    // Independent branches finish and contribute their own lifecycle failures.
+    return yield* Effect.failCause(failures.reduce(Cause.combine));
   }
+  return getPriorOutputs();
 });
 
-interface LifecycleFailure {
+class DependencyUnavailable extends Data.TaggedError("DependencyUnavailable")<{
   fqn: string;
-  logicalId: string;
-  type: string;
-  cause: Cause.Cause<unknown>;
-}
+  failed: boolean;
+}> {}
+
+type ReadySignals = Record<string, Deferred.Deferred<void, DependencyUnavailable>>;
 
 const executeNode = (
   fqn: string,
   node: Apply,
   tracker: Record<string, ResourceTracker>,
   outputs: Record<string, any>,
-  ready: Record<string, Deferred.Deferred<void>>,
-  readyStable: Record<string, Deferred.Deferred<void>>,
+  ready: ReadySignals,
+  readyStable: ReadySignals,
   terminalStatuses: Map<
     string,
     {
@@ -609,11 +756,12 @@ const executeNode = (
   },
   stackName: string,
   stage: string,
-  waitForDeps: (fqns: string[]) => Effect.Effect<void[], never, never>,
-  failures: LifecycleFailure[],
+  waitForDeps: (fqns: string[]) => Effect.Effect<void[], DependencyUnavailable>,
   /** The members of this node's cycle, or `undefined` outside any cycle. */
   cyclePeers: ReadonlySet<string> | undefined,
-): Effect.Effect<void, never, never> =>
+  upstreamsSettled: (fqns: string[]) => boolean,
+  getPriorOutputs: () => Record<string, unknown>,
+): Effect.Effect<void, unknown> =>
   Effect.gen(function* () {
     const inCycle = cyclePeers !== undefined;
     const logicalId = node.resource.LogicalId;
@@ -725,12 +873,80 @@ const executeNode = (
         yield* signalReady;
       });
 
+    const allUpstreamFqns = () => resourceUpstreamFqns(node);
+
     // ── noop ──
 
     if (node.action === "noop") {
-      // No work to do on the cloud resource — the persisted attr is already
-      // stable. Two pieces of row METADATA can still have drifted from the
-      // declaration, and this is the only pass that will ever see them:
+      // A plan-time noop is provisional while an upstream can still change
+      // in this apply: the plan diffed a whole-resource reference to an
+      // updating upstream through its stables-only snapshot, so a change to a
+      // non-stable attribute never reached the diff. Wait for the fresh
+      // upstream outputs and upgrade to an update when the change reaches
+      // this resource's inputs. Comparing against the inputs evaluated over
+      // the PRIOR outputs, rather than the persisted props, keeps a
+      // provider's deliberate noop intact when no upstream moved.
+      const upstreams = allUpstreamFqns();
+      if (!inCycle && !upstreamsSettled(upstreams)) {
+        yield* waitForDeps(upstreams);
+        const priorOutputs = getPriorOutputs();
+        const moved = hasMovedDependency(upstreams, priorOutputs, outputs);
+        const current = moved ? yield* resolveNoopInputs(node, outputs) : undefined;
+        const prior = current && (yield* resolveNoopInputs(node, priorOutputs));
+        if (
+          current &&
+          prior &&
+          (havePropsChanged(prior.props, current.props) ||
+            diffBindings(prior.bindings, current.bindings).some(
+              (binding) => binding.action !== "noop",
+            ))
+        ) {
+          const { props: news, bindings: bindingOutputs } = current;
+          const instanceId = node.state.instanceId;
+          yield* admitResolvedIdentity(node, news, fqn, logicalId, instanceId, node.state.attr);
+          yield* report("updating");
+          const attr = yield* node.provider
+            .reconcile({
+              id: logicalId,
+              fqn,
+              news,
+              instanceId,
+              bindings: bindingOutputs,
+              session: scopedSession,
+              olds: node.state.props,
+              output: node.state.attr,
+            })
+            .pipe(instrumentLifecycle("update", fqn, node.resource.Type, logicalId, instanceId));
+          yield* commit<UpdatedResourceState>({
+            status: "updated",
+            fqn,
+            logicalId,
+            instanceId,
+            resourceType: node.resource.Type,
+            props: news,
+            attr,
+            bindings: bindingOutputs,
+            providerVersion: node.provider.version ?? 0,
+            downstream: node.downstream,
+            removalPolicy: node.resource.RemovalPolicy,
+            // A noop never switches modes (that plans a replacement); keep
+            // the row's stamp for mode-agnostic providers.
+            providerMode: node.mode ?? node.state.providerMode,
+          });
+          yield* storeAndSignal({
+            output: attr,
+            props: news,
+            bindings: bindingOutputs,
+            instanceId,
+          });
+          yield* signalReadyStable;
+          yield* markTerminal("updated");
+          return;
+        }
+      }
+
+      // Publish the persisted attr for the initial pass. Row metadata can
+      // also drift from the declaration without changing desired props:
       //
       // 1. `resourceType` — the row was persisted under a legacy type name
       //    (the type was since renamed and carries the old name as an
@@ -787,12 +1003,6 @@ const executeNode = (
       yield* signalReadyStable;
       return;
     }
-
-    const allUpstreamFqns = () => {
-      const propDeps = Object.keys(Output.resolveUpstream(node.props));
-      const bindingDeps = Object.keys(Output.resolveUpstream(node.bindings));
-      return [...new Set([...propDeps, ...bindingDeps])];
-    };
 
     // A cycle precreates before its peers reconcile. An upstream outside the
     // cycle (in no cycle, or in another one) cannot depend on it, so wait for
@@ -1520,27 +1730,6 @@ const executeNode = (
 
     return yield* Effect.die(`Unknown action: ${(node as { action: string }).action}`);
   }).pipe(
-    Effect.catchCause((cause) =>
-      // Record the failure, propagate it to any downstream resources waiting on
-      // our Deferred (so their waitForDeps short-circuits instead of deadlocking),
-      // emit a "fail" status, and resolve to void so Effect.all
-      // does not interrupt sibling fibers. The aggregated cause is raised at
-      // the end of executePlan.
-      Effect.gen(function* () {
-        failures.push({ fqn, logicalId: node.resource.LogicalId, type: node.resource.Type, cause });
-        yield* Deferred.failCause(ready[fqn], cause as Cause.Cause<never>);
-        yield* Deferred.failCause(readyStable[fqn], cause as Cause.Cause<never>);
-        yield* reportEvent({
-          type: "apply.resource.status",
-          fqn,
-          id: node.resource.LogicalId,
-          resourceType: node.resource.Type,
-          status: "fail",
-          message: failureMessage(cause),
-          providerMode: node.mode,
-        });
-      }),
-    ),
     Effect.withSpan("apply.resource", {
       attributes: {
         "alchemy.resource.fqn": fqn,
@@ -1549,7 +1738,7 @@ const executeNode = (
         "alchemy.resource.action": node.action,
       },
     }),
-  ) as Effect.Effect<void, never, never>;
+  ) as Effect.Effect<void, unknown>;
 
 // ── Task execution ─────────────────────────────────────────────────────────
 //
@@ -1582,8 +1771,8 @@ const executeActionNode = (
   node: ActionApply,
   tracker: Record<string, ResourceTracker>,
   outputs: Record<string, any>,
-  ready: Record<string, Deferred.Deferred<void>>,
-  readyStable: Record<string, Deferred.Deferred<void>>,
+  ready: ReadySignals,
+  readyStable: ReadySignals,
   terminalStatuses: Map<
     string,
     {
@@ -1605,9 +1794,8 @@ const executeActionNode = (
   },
   stackName: string,
   stage: string,
-  waitForDeps: (fqns: string[]) => Effect.Effect<void[], never, never>,
-  failures: LifecycleFailure[],
-): Effect.Effect<void, never, any> =>
+  waitForDeps: (fqns: string[]) => Effect.Effect<void[], DependencyUnavailable>,
+): Effect.Effect<void, unknown, any> =>
   Effect.gen(function* () {
     const task = node.def;
     const logicalId = task.LogicalId;
@@ -1709,21 +1897,6 @@ const executeActionNode = (
     terminalStatuses.set(fqn, { fqn, id: logicalId, type: task.Type, status: "ran" });
     yield* report("ran");
   }).pipe(
-    Effect.catchCause((cause) =>
-      Effect.gen(function* () {
-        failures.push({ fqn, logicalId: node.def.LogicalId, type: node.def.Type, cause });
-        yield* Deferred.failCause(ready[fqn], cause as Cause.Cause<never>);
-        yield* Deferred.failCause(readyStable[fqn], cause as Cause.Cause<never>);
-        yield* reportEvent({
-          type: "apply.resource.status",
-          fqn,
-          id: node.def.LogicalId,
-          resourceType: node.def.Type,
-          status: "fail",
-          message: failureMessage(cause),
-        });
-      }),
-    ),
     Effect.withSpan("apply.action", {
       attributes: {
         "alchemy.action.fqn": fqn,
@@ -1732,7 +1905,7 @@ const executeActionNode = (
         "alchemy.action.verb": node.action,
       },
     }),
-  ) as Effect.Effect<void, never, any>;
+  );
 
 // ── Phase 3: imperative convergence loop ───────────────────────────────────
 //
@@ -1768,23 +1941,35 @@ const converge = Effect.fn(function* (
   },
   stackName: string,
   stage: string,
+  priorOutputs: Record<string, unknown>,
 ) {
   for (;;) {
     let anyUpdated = false;
 
     for (const [fqn, node] of Object.entries(plan.resources)) {
-      if (node.action === "noop") continue;
       if (!tracker[fqn]) continue;
 
-      const newProps = (yield* Output.evaluate(node.props, outputs)) as Record<string, any>;
+      const provisionalNoop = node.action === "noop" && !terminalStatuses.has(fqn);
+      if (
+        provisionalNoop &&
+        !hasMovedDependency(resourceUpstreamFqns(node), priorOutputs, outputs)
+      ) {
+        continue;
+      }
+      const inputs =
+        node.action === "noop"
+          ? yield* resolveNoopInputs(node, outputs)
+          : yield* resolveResourceInputs(node, outputs);
+      if (!inputs) continue;
+      const baseline = provisionalNoop
+        ? yield* resolveNoopInputs(node, priorOutputs)
+        : tracker[fqn];
+      if (!baseline) continue;
+      const { props: newProps, bindings: newBindings } = inputs;
+      const { props: baselineProps, bindings: baselineBindings } = baseline;
 
-      const newBindings = excludeDeletedBindings(yield* Output.evaluate(node.bindings, outputs));
-
-      const oldProps = tracker[fqn].props;
-      const oldBindings = tracker[fqn].bindings;
-
-      const propsChanged = havePropsChanged(oldProps, newProps);
-      const bindingsChanged = JSON.stringify(oldBindings) !== JSON.stringify(newBindings);
+      const propsChanged = havePropsChanged(baselineProps, newProps);
+      const bindingsChanged = JSON.stringify(baselineBindings) !== JSON.stringify(newBindings);
 
       if (!propsChanged && !bindingsChanged) continue;
 
@@ -1793,15 +1978,15 @@ const converge = Effect.fn(function* (
       const logicalId = node.resource.LogicalId;
       const namespace = node.resource.Namespace;
       const instanceId = tracker[fqn].instanceId;
+      const providerMode =
+        node.action === "noop" ? (node.mode ?? node.state.providerMode) : node.mode;
 
       const scopedSession = resourceSession(reportEvent, fqn, logicalId);
 
-      // A cycle peer resolves against its peers' first outputs, so an
-      // identity checked then may resolve differently now. Check the identity
-      // these props resolve to before reconcile claims it.
-      const deferredAdoption = "deferredAdoption" in node ? node.deferredAdoption : undefined;
-      if (propsChanged && deferredAdoption !== undefined) {
-        const observed = yield* observeResolved(
+      // A cycle or provisional noop can resolve to an identity that was not
+      // visible to planning. Admit it before reconcile can claim it.
+      if (propsChanged || node.action === "noop") {
+        yield* admitResolvedIdentity(
           node,
           newProps,
           fqn,
@@ -1809,17 +1994,6 @@ const converge = Effect.fn(function* (
           instanceId,
           tracker[fqn].output,
         );
-        if (observed !== undefined && Unowned.is(observed) && !deferredAdoption.adopt) {
-          return yield* new OwnedBySomeoneElse({
-            message:
-              `Cannot converge resource '${fqn}' (${node.resource.Type}): ` +
-              "its final identity exists in the cloud but is not owned by this " +
-              "stack/stage/logical-id. Re-run with `--adopt` (or " +
-              "wrap the effect in `adopt(true)`) to take it over.",
-            resourceType: node.resource.Type,
-            logicalId,
-          });
-        }
       }
 
       const attr = yield* node.provider
@@ -1830,7 +2004,7 @@ const converge = Effect.fn(function* (
           instanceId,
           bindings: newBindings,
           session: scopedSession,
-          olds: oldProps,
+          olds: tracker[fqn].props,
           output: tracker[fqn].output,
           protected: node.resource.RemovalPolicy === "protect",
         })
@@ -1867,7 +2041,7 @@ const converge = Effect.fn(function* (
           downstream: node.downstream,
           namespace,
           removalPolicy: node.resource.RemovalPolicy,
-          providerMode: node.mode,
+          providerMode,
           adoptionBlocked: node.adoptionBlocked,
         } as UpdatedResourceState,
       });
@@ -1877,7 +2051,7 @@ const converge = Effect.fn(function* (
         id: logicalId,
         type: node.resource.Type,
         status: node.action === "adopted" ? "adopted" : "updated",
-        providerMode: node.mode,
+        providerMode,
       });
     }
 
@@ -2532,6 +2706,13 @@ const withoutGeneration = (
   return generation.status === "replacing"
     ? { ...rest, status: "creating" }
     : { ...rest, status: "created", attr: generation.attr };
+};
+
+/** Upstream FQNs a resource node's props and bindings reference. */
+const resourceUpstreamFqns = (node: Apply): string[] => {
+  const propDeps = Object.keys(Output.resolveUpstream(node.props));
+  const bindingDeps = Object.keys(Output.resolveUpstream(node.bindings));
+  return [...new Set([...propDeps, ...bindingDeps])];
 };
 
 const excludeDeletedBindings = (

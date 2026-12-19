@@ -15,7 +15,7 @@ import * as Schema from "effect/Schema";
 import { resolveStackEntrypoint } from "../Alchemist/Entrypoint.ts";
 import { StackModuleLoader } from "../Alchemist/Entrypoint.ts";
 import * as Alchemist from "../Alchemist/index.ts";
-import { AlchemyContextLive } from "../AlchemyContext.ts";
+import { AlchemyContextLive, withDataDir } from "../AlchemyContext.ts";
 import { ArtifactStore, createArtifactStore } from "../Artifacts.ts";
 import { CredentialsStoreLive } from "../Auth/Credentials.ts";
 import { ProfileStoreLive } from "../Auth/Profile.ts";
@@ -68,6 +68,9 @@ const devOnce = Config.String("ALCHEMY_DEV_ONCE").pipe(
   Config.withDefault(""),
   Effect.map((value) => value === "1" || value === "true"),
 );
+
+/** Immutable managed runs keep dev hosts alive without observing source edits. */
+export const devWatch = Config.Boolean("ALCHEMY_DEV_WATCH").pipe(Config.withDefault(true));
 
 const runDev = Effect.fn(function* (options: DevOptions) {
   const snapshot = yield* Alchemist.importStack(options.main).pipe(
@@ -305,15 +308,16 @@ const makeExec = () =>
     yield* forwardSidecarLogs;
     // Single-pass runs park nothing. Otherwise Node reloads the stack graph in
     // this process; Bun exits for the supervisor to respawn (see above).
-    const run = (yield* devOnce)
-      ? devKeepAlive(runDev(options))
-      : process.versions.bun !== undefined
-        ? runBunDevWatcher(options)
-        : runNodeDevWatcher(options);
+    const run =
+      (yield* devOnce) || !(yield* devWatch)
+        ? devKeepAlive(runDev(options))
+        : process.versions.bun !== undefined
+          ? runBunDevWatcher(options)
+          : runNodeDevWatcher(options);
     // `alchemy dev` supervises this process. If it is SIGKILLed, nothing
     // signals this one, so stop (finalizers included) once it is gone (#3369).
     return yield* Effect.raceFirst(
-      run,
+      run.pipe(withDataDir(options.dataDir)),
       parentExited.pipe(Effect.andThen(Effect.logInfo("alchemy dev exited; shutting down"))),
     );
   }).pipe(

@@ -350,8 +350,8 @@ function PlanRowView(props: {
     const bindingStatus =
       row.action !== "delete"
         ? status
-        : hostStatus === "fail"
-          ? "fail"
+        : hostStatus === "fail" || hostStatus === "interrupted"
+          ? hostStatus
           : isTerminalStatus(hostStatus)
             ? "unbound"
             : isInProgress(hostStatus)
@@ -361,7 +361,11 @@ function PlanRowView(props: {
       <TaskRow
         spinning={status !== "no change" && isInProgress(hostStatus)}
         icon={
-          status === "pending" ? glyphs.bullet : status === "fail" ? glyphs.error : glyphs.success
+          status === "pending" || status === "interrupted"
+            ? glyphs.bullet
+            : status === "fail"
+              ? glyphs.error
+              : glyphs.success
         }
         iconColor={color}
         label={
@@ -394,7 +398,7 @@ function PlanRowView(props: {
         iconColor={color}
         label={row.id}
         detail={rowDetail(status, state?.message)}
-        detailOverflow={status === "fail" ? "wrap" : "truncate"}
+        detailOverflow={status === "fail" || status === "interrupted" ? "wrap" : "truncate"}
         depth={row.depth}
       >
         <Text color={color}>{taskLabel(row.action, status)}</Text>
@@ -470,7 +474,7 @@ function PlanRowView(props: {
       <TaskRow
         spinning={isInProgress(rowState.status)}
         icon={
-          rowState.status === "pending"
+          rowState.status === "pending" || rowState.status === "interrupted"
             ? glyphs.bullet
             : rowState.status === "fail"
               ? glyphs.error
@@ -489,7 +493,9 @@ function PlanRowView(props: {
           </>
         }
         detail={rowDetail(rowState.status, rowState.message)}
-        detailOverflow={rowState.status === "fail" ? "wrap" : "truncate"}
+        detailOverflow={
+          rowState.status === "fail" || rowState.status === "interrupted" ? "wrap" : "truncate"
+        }
         depth={row.depth}
       >
         {modeNote ? <Text tone="muted">({modeNote})</Text> : null}
@@ -581,6 +587,7 @@ function ReviewSummary(props: { label: string; summary: PlanSummaryCounts }): JS
 
 const applySummaryOrder: readonly (ApplyStatus | "no change")[] = [
   "fail",
+  "interrupted",
   "attaching",
   "post-attach",
   "pre-creating",
@@ -612,7 +619,7 @@ function ApplySummary(props: {
   const counts = new Map<ApplyStatus | "no change", number>();
   for (const row of props.rows) {
     const status = props.tasks.get(row.key)?.status ?? "pending";
-    const displayStatus = row.action === "noop" ? "no change" : status;
+    const displayStatus = row.action === "noop" && status !== "interrupted" ? "no change" : status;
     counts.set(displayStatus, (counts.get(displayStatus) ?? 0) + 1);
   }
   const parts = applySummaryOrder
@@ -647,8 +654,9 @@ function ApplySummary(props: {
 const resourceDisplayStatus = (row: ResourceRow, status: ApplyStatus): ApplyStatus | "no change" =>
   row.action === "noop" && (status === "created" || status === "updated") ? "no change" : status;
 
-const taskLabel = (action: ActionVerb, status: ApplyStatus): string =>
-  action === "delete"
+const taskLabel = (action: ActionVerb, status: ApplyStatus): string => {
+  if (status === "interrupted") return status;
+  return action === "delete"
     ? status === "deleted" || status === "orphaned"
       ? status
       : "drop"
@@ -663,6 +671,7 @@ const taskLabel = (action: ActionVerb, status: ApplyStatus): string =>
           : action === "noop"
             ? "skip"
             : "run";
+};
 
 /** Static glyph for a task row; the running state renders a spinner instead. */
 function taskIcon(
@@ -671,7 +680,7 @@ function taskIcon(
   glyphs: ReturnType<typeof useGlyphs>,
 ): string {
   if (status === "fail") return glyphs.error;
-  if (status === "skipped") return glyphs.bullet;
+  if (status === "skipped" || status === "interrupted") return glyphs.bullet;
   if (status === "ran") return action === "noop" ? glyphs.bullet : glyphs.success;
   if (status === "deleted" || status === "orphaned") return glyphs.success;
   if (action === "delete") return glyphs[actionStyle.delete.icon];

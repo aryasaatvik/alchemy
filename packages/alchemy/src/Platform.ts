@@ -184,6 +184,8 @@ export type PlatformServices =
   | Stack
   | StackServices
   | Stage
+  // The instance's runtime context, which bindings read their values through.
+  | RuntimeContext
   // Every platform provides its instance as the generic `Self` (see `make`),
   // which host-agnostic bindings (e.g. Cloudflare `*Http`) name tokens after.
   | Self;
@@ -200,15 +202,19 @@ export interface Platform<
   RuntimeContext extends BaseRuntimeContext,
   BaseShape = {},
   InlineProps extends Resource["Props"] = Resource["Props"],
+  // Tagged hosts can opt into init dependencies their caller must supply.
+  AdditionalInitServices = never,
 > extends Effect.Effect<Resource & RuntimeContext, never, Resource> {
   Type: Resource["Type"];
   Provider: Provider<Resource>;
+  /** Reference a deployed instance without evaluating its runtime implementation. */
+  ref(id: string, options?: { stage?: string; stack?: string }): Effect.Effect<Resource>;
 
   <Self, Shape, Deps = never>(): {
     <
       const Id extends string,
       PropsReq = never,
-      InitReq extends Services | PlatformServices | Resource = never,
+      InitReq extends Services | PlatformServices | Resource | AdditionalInitServices = never,
     >(
       id: Id,
       props:
@@ -252,7 +258,7 @@ export interface Platform<
       const Id extends string,
       Shape extends MainShape,
       PropsReq = never,
-      InitReq extends Services | PlatformServices | Resource = never,
+      InitReq extends Services | PlatformServices | Resource | AdditionalInitServices = never,
     >(
       id: Id,
       props:
@@ -276,7 +282,10 @@ export interface Platform<
     ): Effect.Effect<Resource & Rpc<Self>, never, Resource["Providers"]> &
       Named<Id> &
       PlatformIdentity<Id> & {
-        make<PropsReq = never, InitReq extends Services | PlatformServices | Resource = never>(
+        make<
+          PropsReq = never,
+          InitReq extends Services | PlatformServices | Resource | AdditionalInitServices = never,
+        >(
           props:
             | InputProps<InlineProps>
             | Effect.Effect<InputProps<InlineProps>, ConfigError.ConfigError, PropsReq>,
@@ -527,8 +536,11 @@ export const Platform = <
           }),
         ),
       );
-      const evaluate = () =>
-        Effect.flatMap(isFirstRegistration, (firstRegistration) =>
+      const evaluate = Effect.fnUntraced(function* () {
+        if (globalThis.__ALCHEMY_RUNTIME__ && (yield* CurrentRuntimeContext)) {
+          return yield* resource.ref(id);
+        }
+        return yield* Effect.flatMap(isFirstRegistration, (firstRegistration) =>
           register().pipe(
             Effect.tap((resource) =>
               // Run the hook only for the `yield*` that registered the
@@ -552,6 +564,7 @@ export const Platform = <
             ),
           ),
         );
+      });
       return Object.assign(
         function (props: Props, impl: Impl) {
           return cls.Self.pipe(provideClassLayer(cls.make(props, impl)));
@@ -724,7 +737,13 @@ export const Platform = <
                           // handing it to the RuntimeContext.
                           const key = sanitizeKey(path.join("_"));
                           const node = yield* configProvider.load(path);
-                          if (node) {
+                          // Synthetic record/array nodes have no scalar to bind.
+                          // A declared env entry already owns the runtime value.
+                          if (
+                            key.length > 0 &&
+                            node?.value !== undefined &&
+                            props?.env?.[key] === undefined
+                          ) {
                             const output = Output.literal(Redacted.make(node.value));
                             // The program's own Config: its host keeps the value,
                             // whatever a sandbox gateway does with what bindings bind.
@@ -815,6 +834,14 @@ export const Platform = <
               return Object.assign(instance, {
                 RuntimeContext: runtimeContext,
               }) as R;
+            }),
+          ).pipe((initialize) =>
+            Effect.gen(function* () {
+              if (globalThis.__ALCHEMY_RUNTIME__ && (yield* CurrentRuntimeContext)) {
+                // The child host initializes in its own entrypoint.
+                return yield* resource.ref(id);
+              }
+              return yield* initialize;
             }),
           ),
         );

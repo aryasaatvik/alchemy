@@ -40,6 +40,7 @@ export const ApplyStatus = Schema.Literals([
   "running",
   "ran",
   "skipped",
+  "interrupted",
   "fail",
 ]);
 export type ApplyStatus = typeof ApplyStatus.Type;
