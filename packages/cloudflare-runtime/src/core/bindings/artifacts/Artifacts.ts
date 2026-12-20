@@ -7,6 +7,7 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Scope from "effect/Scope";
 import * as ScopedCache from "effect/ScopedCache";
+import * as Semaphore from "effect/Semaphore";
 import * as Storage from "../../globals/Storage.ts";
 import { DEFAULT_COMPATIBILITY_DATE } from "../../internal/constants.ts";
 import {
@@ -169,7 +170,11 @@ const startNamespace = Effect.fn(function* (namespace: string, gitPort?: number)
   // The Git socket only handles authenticated HTTP. Give Worker RPC a
   // separate socket and a private CONNECT host per namespace.
   const http = { capnpConnectHost: randomUUID() };
-  const detach = () => relay.setRuntimePort(undefined);
+  let stopped = false;
+  const detach = () => {
+    stopped = true;
+    relay.setRuntimePort(undefined);
+  };
   const ports = yield* workerd.serve(
     {
       sockets: [
@@ -212,8 +217,12 @@ const startNamespace = Effect.fn(function* (namespace: string, gitPort?: number)
   if (!ports.rpc || !ports.git) return yield* failure("Missing bound Artifacts ports");
   // Stop forwarding Git credentials before workerd releases its port.
   yield* Effect.addFinalizer(() => Effect.sync(detach));
+  if (stopped) return yield* failure("Artifacts exited during startup");
   relay.setRuntimePort(ports.git);
-  return { name, external: { address: `127.0.0.1:${ports.rpc}`, http } };
+  return {
+    service: { name, external: { address: `127.0.0.1:${ports.rpc}`, http } },
+    stopped: () => stopped,
+  };
 });
 
 class NamespaceKey extends Data.Class<{ namespace: string; gitPort?: number }> {}
@@ -236,6 +245,17 @@ export const ArtifactsLive = Layer.effect(
           );
         }),
     });
+
+    // Invalidation removes the cache entry before its scope finishes closing.
+    // Serialize rebinds so a replacement cannot race its predecessor's listener.
+    const rebind = yield* Semaphore.make(1);
+    const getHost = (key: NamespaceKey) =>
+      rebind.withPermits(1)(
+        Effect.gen(function* () {
+          yield* ScopedCache.invalidateWhen(hosts, key, (host) => host.stopped());
+          return (yield* ScopedCache.get(hosts, key)).service;
+        }),
+      );
 
     return Artifacts.of(
       Effect.sync(() => {
@@ -273,10 +293,7 @@ export const ArtifactsLive = Layer.effect(
             },
             bind: (binding, namespace, gitPort) =>
               Effect.gen(function* () {
-                const host = yield* ScopedCache.get(
-                  hosts,
-                  new NamespaceKey({ namespace, gitPort }),
-                );
+                const host = yield* getHost(new NamespaceKey({ namespace, gitPort }));
                 if (!services.includes(host)) services.push(host);
                 return {
                   name: binding,
