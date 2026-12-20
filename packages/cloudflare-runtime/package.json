@@ -764,6 +764,7 @@
     "capnp-es": "catalog:",
     "magic-string": "catalog:",
     "mime": "catalog:",
+    "miniflare": "catalog:",
     "sharp": "catalog:",
     "unenv": "catalog:",
     "workerd": "catalog:",

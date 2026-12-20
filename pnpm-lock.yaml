@@ -11177,6 +11177,9 @@ importers:
       mime:
         specifier: 'catalog:'
         version: 4.1.1
+      miniflare:
+        specifier: 'catalog:'
+        version: 5.20261216.0(@types/node@26.6.5)
       sharp:
         specifier: 'catalog:'
         version: 0.35.5(@types/node@26.6.5)

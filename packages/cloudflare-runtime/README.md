@@ -28,11 +28,18 @@ miniflare's `DEFAULT_COMPAT_DATE` does. Raise them together.
 of their own before 2026-11-17. From that date workerd turns it on by default
 and warns about the flag, as it does for any flag that is already a default.
 
+**Local Artifacts** uses the workspace's pinned Miniflare plugin. Its namespace
+Worker and Git listener live for the runtime layer, so Workers in that layer
+share a repository even as they reload. One process at a time can own a
+namespace in a given storage directory. When updating Miniflare, run
+`pnpm test:core test/bindings/Artifacts.test.ts` here to check the plugin's
+socket, wrapped binding and shared `miniflare:zod` module against workerd.
+
 **Upstream changes left out on purpose:**
 
 | Upstream change | Why it isn't ported |
 | --- | --- |
-| The local Artifacts simulator, and starting local Workflows from Artifacts events (`triggers.events`) | Alchemy's Artifacts binding always uses the deployed service; there is no local simulator for the events to come from. |
+| Starting local Workflows from Artifacts events (`triggers.events`) | The local Artifacts plugin runs without event subscriptions. |
 | Rotating the container session when a Worker's container configuration changes | Containers are adopted by name, as before this sync. Rotating sessions would mean reworking `Docker.ts` for a case that isn't a regression. |
 | Removing containers left by a process that was killed (`SIGKILL`, out of memory) | Upstream's exit-hook cleanup can't run then either. Graceful exits are covered by the scope finalizer. Leftovers carry the `alchemy.runtime` label, so `docker ps -aq --filter label=alchemy.runtime` finds them. |
 | Strict `.assetsignore` decoding when deploying | That change is in Wrangler's deploy path. Alchemy's local asset handling decodes strictly; deploying lives in `packages/cloudflare`. |
