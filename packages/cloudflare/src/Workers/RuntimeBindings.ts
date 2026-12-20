@@ -79,11 +79,7 @@ export const toRuntimeBinding = Effect.fn(function* (
     case "artifacts": {
       if (devRemote?.[b.name]) return Artifacts.remote(b.name, b.namespace);
       const port = yield* optionalEnv("ALCHEMY_ARTIFACTS_GIT_PORT");
-      return Artifacts.local({
-        binding: b.name,
-        namespace: b.namespace,
-        gitPort: port === undefined ? undefined : Number(port),
-      });
+      return Artifacts.local(b.name, b.namespace, port === undefined ? undefined : Number(port));
     }
     case "assets":
       return Assets.local(b.name);

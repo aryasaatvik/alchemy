@@ -1,15 +1,15 @@
 // Alchemy modifications are licensed under Apache-2.0.
-// Adapted from cloudflare/workers-sdk d8899ac4c85ff839d73daa9055a76a36248cd2e3 (MIT).
 // This file includes third-party code; see /THIRD_PARTY_LICENSES.md.
+// Adapted from cloudflare/workers-sdk (61eacca21),
+// packages/miniflare/src/plugins/artifacts/git-client.ts.
 import { Buffer } from "node:buffer";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { access, lstat, mkdtemp, open, rename, unlink } from "node:fs/promises";
-import { rm } from "node:fs/promises";
+import { access, open, unlink } from "node:fs/promises";
+import type { FileHandle } from "node:fs/promises";
 import { devNull, tmpdir } from "node:os";
 import path from "node:path";
-const removeDir = (path: string) => rm(path, { recursive: true, force: true });
-import type { FileHandle } from "node:fs/promises";
+import * as Data from "effect/Data";
 
 const decoder = new TextDecoder();
 type GitOptions = {
@@ -22,8 +22,10 @@ type GitResult = { stdout: Buffer; stderr: Buffer; status: number };
 
 // Git runs on the host, never in the user's Worker. Do not inherit Cloudflare
 // tokens, Git config overrides, or credential helpers from the invoking shell.
-// oxlint-disable-next-line node/no-process-env -- This host subprocess inherits only the allowlisted entries below.
-export function gitEnvironment(source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+export function gitEnvironment(
+  // oxlint-disable-next-line node/no-process-env -- Only the allowlisted host variables reach Git.
+  source: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
   const keep = [
     "PATH",
     "SystemRoot",
@@ -49,13 +51,13 @@ export function gitEnvironment(source: NodeJS.ProcessEnv = process.env): NodeJS.
     ...env,
     // libcurl can consult ~/.netrc even with Git credential helpers disabled.
     // Point HOME at a unique, nonexistent path rather than the host account.
-    HOME: path.join(tmpdir(), `miniflare-artifacts-home-${randomUUID()}`),
+    HOME: path.join(tmpdir(), `alchemy-artifacts-home-${randomUUID()}`),
     GIT_CONFIG_NOSYSTEM: "1",
     // Git for Windows cannot read null-device paths. A unique, nonexistent
     // config path prevents it from falling back to the host's Git settings.
     GIT_CONFIG_GLOBAL:
       process.platform === "win32"
-        ? path.join(tmpdir(), `miniflare-artifacts-empty-${randomUUID()}`)
+        ? path.join(tmpdir(), `alchemy-artifacts-empty-${randomUUID()}`)
         : devNull,
     GIT_CONFIG_COUNT: "1",
     GIT_CONFIG_KEY_0: "credential.helper",
@@ -145,14 +147,14 @@ export async function assertGitAvailable(): Promise<void> {
 }
 
 /** Override repository-local hook configuration for any host Git command. */
-export function gitArgumentsWithoutHooks(args: string[]): string[] {
+function gitArgumentsWithoutHooks(args: string[]): string[] {
   // Command-line config outranks repository-local config; environment config
   // does not. Use a nonexistent path that is unique for each invocation.
-  const noHooks = path.join(tmpdir(), `miniflare-artifacts-no-hooks-${randomUUID()}`);
+  const noHooks = path.join(tmpdir(), `alchemy-artifacts-no-hooks-${randomUUID()}`);
   return ["-c", `core.hooksPath=${noHooks}`, ...args];
 }
 
-export async function runGit(args: string[], options: GitOptions = {}): Promise<GitResult> {
+async function runGit(args: string[], options: GitOptions = {}): Promise<GitResult> {
   return new Promise((resolve, reject) => {
     const env = gitEnvironment();
     if (options.httpAuthorization) {
@@ -244,13 +246,27 @@ export interface GitTreeEntry {
 
 type GitObjectType = "blob" | "tree" | "commit" | "tag";
 
-// oxlint-disable-next-line effecttsgo/extends-native-error -- Git transport promises expose native errors, outside the Effect failure channel
-export class LocalRepositoryStorageError extends Error {
-  constructor(
-    readonly kind: "creation-lock" | "on-disk-conflict",
-    message: string,
-  ) {
-    super(message);
+/**
+ * Artifacts' documented per-file limit (32 MiB). Larger blobs cannot be
+ * pushed, and reading one reports `MEMORY_LIMIT`.
+ */
+export const MAX_BLOB_BYTES = 32 * 1024 * 1024;
+
+/** A Git object too large to return through the binding (`MEMORY_LIMIT`). */
+export class GitObjectTooLargeError extends Data.TaggedError("GitObjectTooLargeError")<{
+  message: string;
+}> {
+  constructor(hash: string) {
+    super({ message: `Git object ${hash} exceeds the ${MAX_BLOB_BYTES} byte limit` });
+  }
+}
+
+export class LocalRepositoryStorageError extends Data.TaggedError("LocalRepositoryStorageError")<{
+  kind: "creation-lock" | "on-disk-conflict";
+  message: string;
+}> {
+  constructor(kind: "creation-lock" | "on-disk-conflict", message: string) {
+    super({ kind, message });
   }
 }
 
@@ -356,62 +372,41 @@ export class GitClient {
   }
 
   async importFrom(url: string, branch?: string, depth?: number): Promise<void> {
-    return withRepositoryCreationLock(this.repository, async () => {
-      await assertImportTargetAvailable(this.repository);
-      const source = importSource(url);
-      if (depth !== undefined && (!Number.isSafeInteger(depth) || depth < 1)) {
-        throw new RangeError("Git import depth must be a positive integer");
-      }
-      // Clone into a private, atomically reserved sibling. Even if another
-      // process creates the final path during the clone, cleanup only touches
-      // the directory we own, never that other process's repository.
-      const staged = await mkdtemp(
-        path.join(path.dirname(this.repository), `.artifacts-import-${process.pid}-`),
-      );
-      // An import may carry credentials. Never let Git redirect them to a
-      // different destination (or silently expand the requested network access).
-      const args = [
-        "-c",
-        "http.followRedirects=false",
-        "-c",
-        "protocol.ext.allow=never",
-        "-c",
-        "protocol.ssh.allow=never",
-        "clone",
-        "--bare",
-      ];
-      if (branch) {
-        args.push("--branch", branch, "--single-branch");
-      }
-      if (depth !== undefined) {
-        // Git's local-path optimization ignores --depth. Use its transport
-        // instead; --no-local has no effect on network remotes.
-        args.push("--depth", String(depth), "--no-local");
-      }
-      args.push(source.url, staged);
-      try {
-        await runGit(args, {
-          httpAuthorization: source.authorization,
-          signal: this.signal,
-        });
-        // A bare clone records remote.origin.url in its local Git config. It may
-        // include credentials used only for the import. Never retain the remote.
-        await new GitClient(staged, this.signal).git(["remote", "remove", "origin"]);
-        await assertImportTargetAvailable(this.repository);
-        await rename(staged, this.repository);
-      } catch (error) {
-        // Git errors can echo URL credentials; do not propagate the raw error.
-        // A failed clone can also leave a config containing the import URL.
-        try {
-          await removeDir(staged);
-        } catch {
-          throw new Error(
-            `Git import failed and the partial repository at "${staged}" could not be removed. Delete it before retrying.`,
-          );
-        }
-        throw safeImportError(error);
-      }
-    });
+    // withNewRepository owns the staging directory and only publishes it
+    // once the one-time remote has been removed and the metadata is ready.
+    const source = importSource(url);
+    if (depth !== undefined && (!Number.isSafeInteger(depth) || depth < 1)) {
+      throw new RangeError("Git import depth must be a positive integer");
+    }
+    // An import may carry credentials. Never let Git redirect them to a
+    // different destination (or silently expand the requested network access).
+    const args = [
+      "-c",
+      "http.followRedirects=false",
+      "-c",
+      "protocol.ext.allow=never",
+      "-c",
+      "protocol.ssh.allow=never",
+      "clone",
+      "--bare",
+    ];
+    if (branch) {
+      args.push("--branch", branch, "--single-branch");
+    }
+    if (depth !== undefined) {
+      args.push("--depth", String(depth));
+    }
+    args.push("--", source.url, this.repository);
+    try {
+      await runGit(args, {
+        httpAuthorization: source.authorization,
+        signal: this.signal,
+      });
+      await this.git(["remote", "remove", "origin"]);
+    } catch (error) {
+      // A Git failure can echo credentials from the clone URL.
+      throw safeImportError(error);
+    }
   }
 
   async configure(generation: string): Promise<void> {
@@ -453,12 +448,11 @@ export class GitClient {
     if ((await this.objectType(hash)) !== "blob") {
       return null;
     }
-    const object = await this.git(["cat-file", "blob", hash]);
-    return { data: Buffer.from(object.stdout).toString("base64") };
+    return this.readBlobData(hash);
   }
 
   async readTree(hash: string): Promise<GitTreeEntry[] | null> {
-    if ((await this.objectType(hash)) !== "tree") {
+    if (!(await this.expectObjectType(hash, "tree"))) {
       return null;
     }
     const tree = await this.git(["ls-tree", "-z", hash]);
@@ -482,7 +476,7 @@ export class GitClient {
   }
 
   async readCommit(hash: string): Promise<CommitMetadata | null> {
-    if ((await this.objectType(hash)) !== "commit") {
+    if (!(await this.expectObjectType(hash, "commit"))) {
       return null;
     }
     const object = await this.git(["cat-file", "commit", hash]);
@@ -506,10 +500,34 @@ export class GitClient {
       return null;
     }
     // Read the matched object, not a revision expression built from a path.
-    const object = await this.git(["cat-file", "blob", match[2]], {
-      allowFailure: true,
-    });
-    return object.status === 0 ? { data: Buffer.from(object.stdout).toString("base64") } : null;
+    if ((await this.objectType(match[2])) !== "blob") {
+      return null;
+    }
+    return this.readBlobData(match[2]);
+  }
+
+  private async readBlobData(hash: string): Promise<{ data: string }> {
+    const size = await this.git(["cat-file", "-s", hash]);
+    if (Number(decoder.decode(size.stdout).trim()) > MAX_BLOB_BYTES) {
+      throw new GitObjectTooLargeError(hash);
+    }
+    const object = await this.git(["cat-file", "blob", hash]);
+    return { data: Buffer.from(object.stdout).toString("base64") };
+  }
+
+  /**
+   * `null` for a missing object. An object of another type is an error, as
+   * the public `readTree()` and `readCommit()` contracts require.
+   */
+  private async expectObjectType(hash: string, expected: GitObjectType): Promise<boolean> {
+    const type = await this.objectType(hash);
+    if (type === null) {
+      return false;
+    }
+    if (type !== expected) {
+      throw new Error(`Git object ${hash} is a ${type}, not a ${expected}`);
+    }
+    return true;
   }
 
   async log(ref?: string, limit = 50, offset = 0): Promise<CommitMetadata[]> {
@@ -592,36 +610,11 @@ function importSource(url: string): {
   url: string;
   authorization?: { origin: string; value: string };
 } {
-  // SSH reads host config and private keys outside the sanitized Git env.
-  // Local paths remain supported, but never hand an SSH source to Git.
-  if (/^ext::/i.test(url)) {
-    throw new Error("Git import protocol ext is not supported");
-  }
-  if (/^[a-z][a-z\d+.-]*::/i.test(url)) {
-    throw new Error("Git import remote helpers are not supported");
-  }
-  if (isSshSource(url)) {
-    throw new Error("Git import SSH sources are not supported");
-  }
-  if (/^[a-z][a-z\d+.-]*:\/\//i.test(url) && !/^(?:https?|file|git):\/\//i.test(url)) {
-    throw new Error("Git import protocol is not supported");
-  }
-  // Only parse HTTP(S) URLs, where userinfo can be written into Git config.
-  if (!/^https?:\/\//i.test(url)) {
-    return { url };
-  }
-  let source: URL;
-  try {
-    source = new URL(url);
-  } catch {
-    throw new Error("Git import source URL is invalid");
-  }
-  if (!source.username && !source.password) {
-    return { url };
-  }
-  if (source.protocol !== "https:") {
-    throw new Error("Git import credentials require HTTPS");
-  }
+  // The binding only accepts HTTPS. Enforce it again at the host boundary
+  // before handing an untrusted URL to Git.
+  const source = new URL(url);
+  if (source.protocol !== "https:") throw new Error("Git import requires HTTPS");
+  if (!source.username && !source.password) return { url: source.href };
   const value = `Authorization: Basic ${Buffer.from(
     `${decodeURIComponent(source.username)}:${decodeURIComponent(source.password)}`,
   ).toString("base64")}`;
@@ -633,36 +626,8 @@ function importSource(url: string): {
   return { url: source.href, authorization: { origin, value } };
 }
 
-function isSshSource(source: string): boolean {
-  if (/^(?:ssh|git\+ssh|ssh\+git):\/\//i.test(source)) {
-    return true;
-  }
-  // Git interprets a colon before the first slash as scp-style SSH. Only
-  // Windows treats drive-relative and drive-absolute names as local paths.
-  return (
-    !(process.platform === "win32" && /^[a-z]:/i.test(source)) &&
-    /^[^/]+:/.test(source) &&
-    !/^[a-z][a-z\d+.-]*:\/\//i.test(source)
-  );
-}
-
-async function assertImportTargetAvailable(repository: string): Promise<void> {
-  try {
-    await lstat(repository);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      return;
-    }
-    throw error;
-  }
-  throw new Error("Git import target already exists");
-}
-
 function safeImportError(error: unknown): Error {
   const detail = error instanceof Error ? error.message.toLowerCase() : "";
-  if (detail === "git import target already exists") {
-    return new Error("Git import target already exists");
-  }
   if (
     detail.includes("authentication failed") ||
     detail.includes("could not read username") ||

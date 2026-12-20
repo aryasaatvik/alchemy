@@ -39,7 +39,7 @@ export type NamespaceProps = {
  *
  * Artifacts namespaces are implicit (created on first repo write) and require
  * no deploy-time provisioning, so this is a pure binding marker rather than
- * a full Resource. The Worker provider sees this object in `bindings: { ... }`
+ * a full Resource. The Worker provider sees this object in `env: { ... }`
  * and emits the corresponding `{ type: "artifacts", name, namespace }` binding
  * to the script.
  */
@@ -86,12 +86,23 @@ export const isNamespace = (value: unknown): value is Namespace =>
  * const Repos = Cloudflare.Artifacts.Namespace("Repos", { namespace: "starter-repos" });
  * ```
  *
+ * ### Local development
+ * `alchemy dev` serves Artifacts repositories from disk. Install Git 2.32 or
+ * newer on PATH. The binding returns a loopback Git remote and local tokens.
+ * Repositories persist under `.alchemy/local/artifacts` across restarts.
+ * Local changes stay on disk when you deploy.
+ *
+ * To use the deployed namespace during development, opt in on the namespace:
+ * ```typescript
+ * const Repos = Cloudflare.Artifacts.Namespace("Repos").pipe(Alchemy.remote());
+ * ```
+ *
  * ### Binding to a Worker
  * **Example:** Wiring it into a Worker
  * ```typescript
  * export const Worker = Cloudflare.Worker("Worker", {
  *   main: "./src/worker.ts",
- *   bindings: { Repos },
+ *   env: { Repos },
  * });
  *
  * export type WorkerEnv = Cloudflare.InferEnv<typeof Worker>;
@@ -110,7 +121,7 @@ export const isNamespace = (value: unknown): value is Namespace =>
  *
  * **Example:** Effect-style worker (explicit access level)
  * ```typescript
- * const artifacts = yield* Cloudflare.Artifacts.ReadWriteNamespace(Repos);
+ * const artifacts = yield* Cloudflare.Artifacts.ReadWriteNamespace(yield* Repos);
  * const repo = yield* artifacts.create("starter-repo", {
  *   setDefaultBranch: "main",
  * });
@@ -118,7 +129,7 @@ export const isNamespace = (value: unknown): value is Namespace =>
  *
  * **Example:** Effect-style worker reading history (read-only access)
  * ```typescript
- * const artifacts = yield* Cloudflare.Artifacts.ReadNamespace(Repos);
+ * const artifacts = yield* Cloudflare.Artifacts.ReadNamespace(yield* Repos);
  * const repo = yield* artifacts.get("starter-repo");
  * const commits = yield* repo.log({ ref: "main", limit: 10 });
  * const readme = yield* repo.readFile({ ref: "main", path: "README.md" });
@@ -140,7 +151,7 @@ export const Namespace: (
     return yield* Effect.die(new InvalidNamespaceError({ namespace }));
   }
   return {
-    devRemote: (yield* ProviderModePolicy) === true || undefined,
+    ...((yield* ProviderModePolicy) && { devRemote: true }),
     kind: NamespaceTypeId,
     name,
     namespace,
