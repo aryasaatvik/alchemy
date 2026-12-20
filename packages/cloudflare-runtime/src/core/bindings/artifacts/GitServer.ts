@@ -1,27 +1,28 @@
 // Alchemy modifications are licensed under Apache-2.0.
-// Adapted from cloudflare/workers-sdk d8899ac4c85ff839d73daa9055a76a36248cd2e3 (MIT).
 // This file includes third-party code; see /THIRD_PARTY_LICENSES.md.
+// Adapted from cloudflare/workers-sdk (61eacca21),
+// packages/miniflare/src/plugins/artifacts/git-sidecar.ts.
 import { Buffer } from "node:buffer";
 import { spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
-import { mkdir, mkdtemp, readdir, rename, stat } from "node:fs/promises";
-import { rm } from "node:fs/promises";
+import { createHash, randomBytes } from "node:crypto";
+import { chmod, rm, mkdir, mkdtemp, readdir, rename, stat, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { Transform } from "node:stream";
-const removeDir = (path: string) => rm(path, { recursive: true, force: true });
-import { z } from "zod";
+import * as Result from "effect/Result";
+import * as Schema from "effect/Schema";
 import {
   assertGitAvailable,
   GitClient,
-  gitArgumentsWithoutHooks,
+  GitObjectTooLargeError,
+  MAX_BLOB_BYTES,
   gitEnvironment,
   LocalRepositoryStorageError,
   stopGitProcess,
   withRepositoryCreationLock,
-} from "./git-client.ts";
-import type { RepositoryState } from "./git-client.ts";
-import { assertSupportedGitLayout, repositoryDirectory, repositoryPath } from "./storage.ts";
+} from "./GitClient.ts";
+import type { RepositoryState } from "./GitClient.ts";
 
 const adminPath = "/__local_artifacts__";
 const componentPattern = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
@@ -33,71 +34,117 @@ type InFlightGitRequest = {
 };
 const decoder = new TextDecoder();
 
+/**
+ * Keep repository paths short: native Git adds long pack and lock filenames.
+ * Hash the tuple rather than nesting namespace and repository hashes. Each
+ * identifier retains 128 bits and no user input becomes a path component.
+ */
+function repositoryDirectory(namespace: string, name: string): string {
+  const id = createHash("sha256")
+    .update(JSON.stringify([namespace, name]))
+    .digest("hex")
+    .slice(0, 32);
+  return `${id}.git`;
+}
+
+function repositoryPath(root: string, namespace: string, name: string): string {
+  return path.join(root, repositoryDirectory(namespace, name));
+}
+
+const removeDir = (dir: string) => rm(dir, { recursive: true, force: true });
+
 export interface GitSidecar {
   address: string;
   secret: string;
   close(): Promise<void>;
 }
 
-const adminBase = z.object({
-  namespace: z.string().regex(componentPattern),
-  name: z.string().regex(componentPattern),
-});
-const generatedRepo = adminBase.extend({ generation: z.string().min(1) });
-const AdminRequestSchema = z.discriminatedUnion("action", [
-  generatedRepo.extend({
-    action: z.literal("create"),
-    defaultBranch: z.string().optional(),
+const component = Schema.String.check(Schema.isPattern(componentPattern));
+const generated = { namespace: component, name: component, generation: Schema.NonEmptyString };
+const object = { ...generated, hash: Schema.NonEmptyString };
+const AdminRequest = Schema.Union([
+  Schema.Struct({
+    ...generated,
+    action: Schema.Literal("create"),
+    defaultBranch: Schema.optionalKey(Schema.String),
   }),
-  generatedRepo.extend({ action: z.literal("delete") }),
-  generatedRepo.extend({
-    action: z.literal("fork"),
-    sourceName: z.string().regex(componentPattern),
-    sourceBranch: z.string().min(1),
-    defaultBranchOnly: z.boolean().optional(),
+  Schema.Struct({ ...generated, action: Schema.Literal("delete") }),
+  Schema.Struct({
+    ...generated,
+    action: Schema.Literal("fork"),
+    sourceName: component,
+    sourceBranch: Schema.NonEmptyString,
+    defaultBranchOnly: Schema.optionalKey(Schema.Boolean),
   }),
-  generatedRepo.extend({
-    action: z.literal("import"),
-    sourceUrl: z.string().min(1),
-    branch: z.string().optional(),
-    depth: z.number().optional(),
+  Schema.Struct({
+    ...generated,
+    action: Schema.Literal("import"),
+    sourceUrl: Schema.NonEmptyString,
+    branch: Schema.optionalKey(Schema.String),
+    depth: Schema.optionalKey(Schema.Number),
   }),
-  generatedRepo.extend({ action: z.literal("refs") }),
-  generatedRepo.extend({
-    action: z.literal("readBlob"),
-    hash: z.string().min(1),
+  Schema.Struct({ ...generated, action: Schema.Literal("refs") }),
+  Schema.Struct({ ...object, action: Schema.Literal("readBlob") }),
+  Schema.Struct({ ...object, action: Schema.Literal("readTree") }),
+  Schema.Struct({ ...object, action: Schema.Literal("readCommit") }),
+  Schema.Struct({
+    ...generated,
+    action: Schema.Literal("file"),
+    ref: Schema.NonEmptyString,
+    path: Schema.NonEmptyString,
   }),
-  generatedRepo.extend({
-    action: z.literal("readTree"),
-    hash: z.string().min(1),
+  Schema.Struct({
+    ...generated,
+    action: Schema.Literal("log"),
+    ref: Schema.optionalKey(Schema.String),
+    limit: Schema.optionalKey(Schema.Number),
+    offset: Schema.optionalKey(Schema.Number),
   }),
-  generatedRepo.extend({
-    action: z.literal("readCommit"),
-    hash: z.string().min(1),
-  }),
-  generatedRepo.extend({
-    action: z.literal("file"),
-    ref: z.string().min(1),
-    path: z.string().min(1),
-  }),
-  generatedRepo.extend({
-    action: z.literal("log"),
-    ref: z.string().optional(),
-    limit: z.number().optional(),
-    offset: z.number().optional(),
-  }),
-  generatedRepo.extend({
-    action: z.literal("abortPush"),
-    requestId: z.uuid(),
+  Schema.Struct({
+    ...generated,
+    action: Schema.Literal("abortPush"),
+    requestId: Schema.String.check(Schema.isUUID()),
   }),
 ]);
-
-type AdminRequest = z.infer<typeof AdminRequestSchema>;
+type AdminRequest = typeof AdminRequest.Type;
+// The namespace Worker supplies the repository identity with each request.
+type WithoutIdentity<T> = T extends unknown ? Omit<T, keyof typeof generated> : never;
+export type BackendRequest = WithoutIdentity<AdminRequest>;
+const decodeAdminRequest = Schema.decodeUnknownResult(AdminRequest);
 type GitAction = Exclude<AdminRequest, { action: "abortPush" }>;
 type CreateRequest = Extract<AdminRequest, { action: "create" }>;
 type ForkRequest = Extract<AdminRequest, { action: "fork" }>;
 type ImportRequest = Extract<AdminRequest, { action: "import" }>;
 type NewRepositoryRequest = CreateRequest | ForkRequest | ImportRequest;
+
+// Native Git has no per-file push limit, so a trusted hook enforces the
+// Artifacts one. `--not --all` checks only objects new to this repository.
+const PRE_RECEIVE_HOOK = `#!/bin/sh
+# Installed by Alchemy's local Artifacts simulator.
+zero=0000000000000000000000000000000000000000
+while read -r old new ref; do
+	[ "$new" = "$zero" ] && continue
+	large=$(git rev-list --objects --filter=blob:limit=${MAX_BLOB_BYTES + 1} --filter-print-omitted "$new" --not --all | sed -n 's/^~//p' | head -n 1)
+	if [ -n "$large" ]; then
+		echo "Artifacts does not accept files larger than 32 MiB ($ref contains blob $large)." >&2
+		exit 1
+	fi
+done
+`;
+
+/** Hooks for http-backend only. Repository-local hooks never run. */
+async function createPushHooks(): Promise<string> {
+  const hooks = await mkdtemp(path.join(tmpdir(), "alchemy-artifacts-hooks-"));
+  const hook = path.join(hooks, "pre-receive");
+  try {
+    await writeFile(hook, PRE_RECEIVE_HOOK);
+    await chmod(hook, 0o755);
+    return hooks;
+  } catch (cause) {
+    await removeDir(hooks);
+    throw cause;
+  }
+}
 
 function createGitSecret(): string {
   return randomBytes(32).toString("hex");
@@ -105,10 +152,21 @@ function createGitSecret(): string {
 
 export async function startGitSidecar(root: string): Promise<GitSidecar> {
   await mkdir(root, { recursive: true });
-  await assertSupportedGitLayout(root);
+
   await assertGitAvailable();
   await cleanupInterruptedRepositories(root);
   const secret = createGitSecret();
+  const hooks = await createPushHooks();
+  try {
+    return await startGitServer(root, hooks, secret);
+  } catch (error) {
+    // close() removes the hooks; a failed start never returns a sidecar.
+    await removeDir(hooks);
+    throw error;
+  }
+}
+
+async function startGitServer(root: string, hooks: string, secret: string): Promise<GitSidecar> {
   const shutdown = new AbortController();
   const repositoryLocks: RepositoryLocks = new Map();
   const inFlight = new Map<string, InFlightGitRequest>();
@@ -117,20 +175,28 @@ export async function startGitSidecar(root: string): Promise<GitSidecar> {
       response.writeHead(403).end("Forbidden");
       return;
     }
-    void handleRequest(root, repositoryLocks, inFlight, request, response, shutdown.signal).catch(
-      (error: unknown) => {
-        if (response.headersSent) {
-          response.destroy(error instanceof Error ? error : undefined);
-        } else {
-          const storageError = error instanceof LocalRepositoryStorageError;
-          response.writeHead(storageError ? 409 : 500, {
-            "Content-Type": "text/plain",
-            ...(storageError ? { "X-Local-Artifacts-Storage-Error": error.kind } : {}),
-          });
-          response.end(error instanceof Error ? error.message : "Native Git backend failed");
-        }
-      },
-    );
+    void handleRequest(
+      root,
+      hooks,
+      repositoryLocks,
+      inFlight,
+      request,
+      response,
+      shutdown.signal,
+    ).catch((error: unknown) => {
+      if (response.headersSent) {
+        response.destroy(error instanceof Error ? error : undefined);
+      } else {
+        const storageError = error instanceof LocalRepositoryStorageError;
+        const tooLarge = error instanceof GitObjectTooLargeError;
+        response.writeHead(storageError ? 409 : tooLarge ? 413 : 500, {
+          "Content-Type": "text/plain",
+          ...(storageError ? { "X-Local-Artifacts-Storage-Error": error.kind } : {}),
+          ...(tooLarge ? { "X-Local-Artifacts-Object-Error": "memory-limit" } : {}),
+        });
+        response.end(error instanceof Error ? error.message : "Native Git backend failed");
+      }
+    });
   });
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
@@ -139,7 +205,7 @@ export async function startGitSidecar(root: string): Promise<GitSidecar> {
       resolve();
     });
   });
-  // The listener outlives this function; ArtifactsController closes it on disposal.
+  // The listener outlives this function; the namespace scope closes it on disposal.
   // `using` here would close it before workerd could make any requests.
   server.unref();
   const addressInfo = server.address();
@@ -150,15 +216,16 @@ export async function startGitSidecar(root: string): Promise<GitSidecar> {
   return {
     address,
     secret,
-    close() {
+    async close() {
       shutdown.abort();
-      return new Promise<void>((resolve, reject) => {
-        server.close((error: NodeJS.ErrnoException | undefined) => {
-          if (error && error.code !== "ERR_SERVER_NOT_RUNNING") reject(error);
-          else resolve();
+      try {
+        await new Promise<void>((resolve, reject) => {
+          server.close((error) => (error ? reject(error) : resolve()));
+          server.closeAllConnections();
         });
-        server.closeAllConnections();
-      });
+      } finally {
+        await removeDir(hooks);
+      }
     },
   };
 }
@@ -183,6 +250,7 @@ function parseGitPath(pathname: string): {
 // packfiles on node:http rather than buffering them through a Worker router.
 async function handleRequest(
   root: string,
+  hooks: string,
   locks: RepositoryLocks,
   inFlight: Map<string, InFlightGitRequest>,
   request: IncomingMessage,
@@ -222,6 +290,7 @@ async function handleRequest(
     try {
       await runGitHttpBackend(
         root,
+        hooks,
         request,
         response,
         `/${repositoryDirectory(namespace, repository)}${suffix}`,
@@ -256,7 +325,12 @@ async function handleAdmin(
     response.writeHead(405).end("Method not allowed");
     return;
   }
-  const body = AdminRequestSchema.parse(JSON.parse(decoder.decode(await readRequest(request))));
+  const result = decodeAdminRequest(JSON.parse(decoder.decode(await readRequest(request))));
+  if (Result.isFailure(result)) {
+    response.writeHead(400).end("Invalid Artifacts request");
+    return;
+  }
+  const body = result.success;
   const repository = repositoryPath(root, body.namespace, body.name);
   if (body.action === "abortPush") {
     const active = inFlight.get(body.requestId);
@@ -407,10 +481,15 @@ async function retireRepository(repository: string): Promise<void> {
 async function cleanupInterruptedRepositories(root: string): Promise<void> {
   const retired = /^[0-9a-f]{32}\.git\.deleting-[0-9a-f]{32}$/;
   // PID ownership is part of the directory name from its atomic creation.
-  // A second sidecar can share this root while an import/fork is still running.
+  // Older runtimes can still have an import in progress during an upgrade.
   const staging = /^\.artifacts-(?:import|stage)-(\d+)-[a-zA-Z0-9]{6}$/;
   for (const entry of await readdir(root, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue;
+    if (/^[0-9a-f]{64}$/.test(entry.name) || /^artifacts[-:]/.test(entry.name)) {
+      throw new Error(
+        "Unsupported draft Artifacts storage layout. Back up the local repositories before migrating.",
+      );
+    }
     const owner = staging.exec(entry.name);
     let abandoned = false;
     if (owner) {
@@ -450,6 +529,7 @@ function parseGitBackendHeaders(headerBytes: Buffer): {
 
 async function runGitHttpBackend(
   root: string,
+  hooks: string,
   request: IncomingMessage,
   response: ServerResponse,
   pathInfo: string,
@@ -458,7 +538,7 @@ async function runGitHttpBackend(
   signal?: AbortSignal,
 ): Promise<void> {
   return new Promise((resolve, reject) => {
-    const child = spawn("git", gitArgumentsWithoutHooks(["http-backend"]), {
+    const child = spawn("git", ["-c", `core.hooksPath=${hooks}`, "http-backend"], {
       env: {
         ...gitEnvironment(),
         GIT_PROJECT_ROOT: root,
@@ -594,9 +674,8 @@ async function runGitHttpBackend(
       request.unpipe(upload);
       child.stdin.destroy();
     });
-    // Node streams pipe into separate sinks; these are not Effect.pipe calls.
-    // oxlint-disable-next-line effecttsgo/unnecessary-pipe-chain
-    request.pipe(upload).pipe(child.stdin);
+    request.pipe(upload);
+    upload.pipe(child.stdin);
   });
 }
 
