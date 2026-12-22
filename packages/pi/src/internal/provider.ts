@@ -12,6 +12,7 @@ import type {
   AssistantMessageEvent,
   Message,
   Model,
+  Models,
   Provider,
   SimpleStreamOptions,
   StopReason,
@@ -161,14 +162,16 @@ const systemOf = (messages: ReadonlyArray<Message>) => {
 
 /**
  * Keyed by this provider's API name, so a signature written by another pi-ai
- * provider, or before metadata was kept, decodes to nothing.
+ * provider decodes to nothing. Conversations stored before the key was added
+ * hold the metadata itself on their reasoning and tool calls.
  */
 const signatureOf = (metadata: Response.ProviderMetadata): string =>
   JSON.stringify({ [API]: metadata });
 
 const decodeSignature = Schema.decodeUnknownOption(
-  Schema.fromJsonString(Schema.Struct({ [API]: Response.ProviderMetadata })),
+  Schema.fromJsonString(Response.ProviderMetadata),
 );
+const isMetadata = Schema.is(Response.ProviderMetadata);
 
 const mergeMetadata = (
   current: Response.ProviderMetadata | undefined,
@@ -188,11 +191,16 @@ const mergeMetadata = (
   return merged;
 };
 
-const optionsOf = (signature: string | undefined): { readonly options?: Prompt.ProviderOptions } =>
-  Option.match(signature === undefined ? Option.none() : decodeSignature(signature), {
-    onNone: () => ({}),
-    onSome: (kept) => ({ options: kept[API] }),
-  });
+const optionsOf = (
+  signature: string | undefined,
+  part: "text" | "thinking" | "toolCall",
+): { readonly options?: Prompt.ProviderOptions } => {
+  const decoded = signature === undefined ? Option.none() : decodeSignature(signature);
+  if (Option.isNone(decoded)) return {};
+  const kept = decoded.value;
+  if (API in kept) return isMetadata(kept[API]) ? { options: kept[API] } : {};
+  return part === "text" ? {} : { options: kept };
+};
 
 /**
  * Pi's messages as a prompt for `model`. Effect AI's tool results are JSON, so
@@ -241,19 +249,19 @@ export const promptOf = (
           role: "assistant",
           content: message.content.map((part) =>
             part.type === "text"
-              ? { type: "text" as const, text: part.text, ...replay(part.textSignature) }
+              ? { type: "text" as const, text: part.text, ...replay(part.textSignature, part.type) }
               : part.type === "thinking"
                 ? {
                     type: "reasoning" as const,
                     text: part.thinking,
-                    ...replay(part.thinkingSignature),
+                    ...replay(part.thinkingSignature, part.type),
                   }
                 : {
                     type: "tool-call" as const,
                     id: part.id,
                     name: part.name,
                     params: part.arguments,
-                    ...replay(part.thoughtSignature),
+                    ...replay(part.thoughtSignature, part.type),
                   },
           ),
         });
@@ -581,3 +589,39 @@ export const makeProvider = (
     api: { stream, streamSimple: stream },
   }) as Provider;
 };
+
+/**
+ * The model id Pi keeps for the model `name` at `contextWindow` tokens of
+ * context: `name` itself at the model's own window. It is how a
+ * conversation's window survives in its model reference, which Pi stores
+ * with the conversation.
+ */
+export const windowedModelId = (name: string, contextWindow: number | undefined): string =>
+  contextWindow === undefined ? name : `${name}#${contextWindow}`;
+
+/** The context window a model id of the provider `name` sets, or `undefined` for its own. */
+export const windowOfModelId = (name: string, modelId: string): number | undefined => {
+  if (!modelId.startsWith(`${name}#`)) return undefined;
+  const digits = modelId.slice(name.length + 1);
+  return /^[1-9]\d*$/.test(digits) ? Number(digits) : undefined;
+};
+
+/**
+ * `models`, where `getModel(name, windowedModelId(name, n))` is the model
+ * `name` with a context window of `n` tokens. Pi reads the window it
+ * compacts against from the model it gets for a conversation's model
+ * reference, so the window is the conversation's. The model keeps its id, so
+ * answers and usage are recorded under the model's name.
+ */
+export const withContextWindows = <M extends Models>(models: M): M =>
+  new Proxy(models, {
+    get: (target, key, receiver) =>
+      key === "getModel"
+        ? (provider: string, id: string) => {
+            const contextWindow = windowOfModelId(provider, id);
+            if (contextWindow === undefined) return target.getModel(provider, id);
+            const model = target.getModel(provider, provider);
+            return model === undefined ? undefined : { ...model, contextWindow };
+          }
+        : Reflect.get(target, key, receiver),
+  });

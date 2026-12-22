@@ -79,7 +79,13 @@ import { ConversationNotFound, NotOnHarness, PiError } from "./Errors.ts";
 import type { AnyExtension, ExtensionImpl, ExtensionRequirements } from "./Extension.ts";
 import { mcpExtensionName, mcpRegistrations, mcpToolName } from "./internal/mcp.ts";
 import { fromPi } from "./internal/promise.ts";
-import { makeProvider, type RoundModel } from "./internal/provider.ts";
+import {
+  makeProvider,
+  windowedModelId,
+  windowOfModelId,
+  withContextWindows,
+  type RoundModel,
+} from "./internal/provider.ts";
 import { makeEnvFor, sandboxKey } from "./Sandbox.ts";
 import { Storage } from "./Storage.ts";
 import {
@@ -196,6 +202,13 @@ export interface AgentOptions {
    * reads it from `AI.ThinkingLevel`; one that does not ignores it.
    */
   readonly thinkingLevel?: ModelThinkingLevel | null;
+  /**
+   * The tokens of context the conversation's model takes, in place of the
+   * model's `contextWindow` option: what Pi compacts against. It stays with
+   * the conversation across a model change and an eviction; `null` restores
+   * the model's own.
+   */
+  readonly contextWindow?: number | null;
   /**
    * When Pi summarizes this conversation's older entries, and how much it
    * keeps. A field left out is the harness's own (`settings.compaction`);
@@ -815,7 +828,7 @@ export const Harness = <
               ),
             );
           }
-          return piModels;
+          return withContextWindows(piModels);
         }).pipe(Effect.provideContext(base));
         const compile = ({ tool, handler }: { tool: ToolRef; handler: any }): ToolRegistration =>
           handler === undefined
@@ -1268,6 +1281,7 @@ export const Harness = <
     const changeOf = (
       agent: AgentOptions,
       current?: ReadonlyArray<string>,
+      currentModel?: Agent["model"],
     ): Effect.Effect<AgentChange, NotOnHarness> =>
       Effect.gen(function* () {
         const registration = (ref: ToolRef) => {
@@ -1359,15 +1373,36 @@ export const Harness = <
         if (agent.model != null && !models.some(({ model }) => model === agent.model)) {
           return yield* new NotOnHarness({ kind: "model", missing: agent.model.modelName });
         }
+        const window = agent.contextWindow;
+        if (window != null && !(Number.isInteger(window) && window > 0)) {
+          return yield* Effect.die(
+            new RangeError(`A context window is a positive whole number of tokens, not ${window}`),
+          );
+        }
+        // Pi keeps the window in the model reference, so a change to either
+        // writes the reference with the other as it is now.
+        let model: AgentChange["model"];
+        if (agent.model === null) {
+          if (window != null) {
+            return yield* Effect.die(new Error("A context window needs a model to apply to"));
+          }
+          model = null;
+        } else if (agent.model !== undefined || window !== undefined) {
+          const name = agent.model === undefined ? currentModel?.provider : modelName(agent.model);
+          if (name === undefined) {
+            return yield* Effect.die(new Error("A context window needs a model to apply to"));
+          }
+          const kept =
+            currentModel === undefined
+              ? undefined
+              : windowOfModelId(currentModel.provider, currentModel.modelId);
+          model = {
+            provider: name,
+            modelId: windowedModelId(name, window === undefined ? kept : (window ?? undefined)),
+          };
+        }
         return {
-          ...(agent.model !== undefined
-            ? {
-                model:
-                  agent.model === null
-                    ? null
-                    : { provider: modelName(agent.model), modelId: modelName(agent.model) },
-              }
-            : {}),
+          ...(model !== undefined ? { model } : {}),
           ...(agent.thinkingLevel !== undefined ? { thinkingLevel: agent.thinkingLevel } : {}),
           ...(agent.compaction !== undefined ? { compaction: agent.compaction } : {}),
           ...(tools !== undefined ? { tools } : {}),
@@ -1386,15 +1421,19 @@ export const Harness = <
       ...(agent.maxTurns === undefined ? { maxTurns: DEFAULT_MAX_TURNS } : {}),
     });
 
-    /** The tools a conversation has enabled now, by name. */
-    const enabledTools = (conversation: PiConversation) =>
-      fromPi((context) => conversation.agent(context)).pipe(
-        Effect.map((agent) => [
-          ...new Set(
-            [...agent.tools, ...agent.callable, ...agent.deferred].map((tool) => tool.name),
-          ),
-        ]),
-      );
+    /** The tools an agent has enabled, by name. */
+    const enabledTools = (agent: Agent) => [
+      ...new Set([...agent.tools, ...agent.callable, ...agent.deferred].map((tool) => tool.name)),
+    ];
+
+    /**
+     * Whether a change keeps the model or the context window it leaves
+     * unset, which share Pi's model reference, and so reads the current one.
+     */
+    const keepsModelOrWindow = (agent: AgentOptions) =>
+      agent.model === undefined
+        ? agent.contextWindow !== undefined
+        : agent.contextWindow === undefined && agent.model !== null;
 
     const submissionOf = (harness: PiHarness, submission: PiSubmission): Submission => ({
       id: submission.id,
@@ -1456,11 +1495,16 @@ export const Harness = <
             Effect.gen(function* () {
               // An edit (to the tools, or extensions bringing tools) is
               // applied to what the conversation has enabled now.
-              const current =
-                Array.isArray(requested.tools) || requested.tools === null
+              const exact = Array.isArray(requested.tools) || requested.tools === null;
+              const agent =
+                exact && !keepsModelOrWindow(requested)
                   ? undefined
-                  : yield* enabledTools(conversation);
-              const change = yield* changeOf(requested, current);
+                  : yield* fromPi((context) => conversation.agent(context));
+              const change = yield* changeOf(
+                requested,
+                exact || agent === undefined ? undefined : enabledTools(agent),
+                agent?.model,
+              );
               yield* fromPi((context) => conversation.configure(change, context));
             }),
           ),
@@ -1487,7 +1531,10 @@ export const Harness = <
           on((conversation) =>
             Effect.gen(function* () {
               const { name, ...agent } = forkOptions;
-              const change = yield* changeOf(agent);
+              const source = keepsModelOrWindow(agent)
+                ? yield* fromPi((context) => conversation.agent(context))
+                : undefined;
+              const change = yield* changeOf(agent, undefined, source?.model);
               const fork = yield* fromPi((context) =>
                 conversation.fork(
                   entryId,
