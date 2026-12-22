@@ -6,13 +6,14 @@
  *
  * @internal
  */
-import type { ModelOptions } from "@alchemy.run/ai/Model";
+import { ThinkingLevel, type ModelOptions } from "@alchemy.run/ai/Model";
 import type {
   AssistantMessage,
   AssistantMessageEvent,
   Message,
   Model,
   Provider,
+  SimpleStreamOptions,
   StopReason,
   TextContent,
   ThinkingContent,
@@ -33,6 +34,7 @@ import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import { ModelRequest } from "../ModelRequest.ts";
 
 export const API = "alchemy-effect-ai";
 
@@ -391,7 +393,7 @@ const streamWith =
   (
     model: Model<string>,
     context: TranscriptContext,
-    options?: { readonly signal?: AbortSignal; readonly sessionId?: string },
+    options?: Pick<SimpleStreamOptions, "signal" | "sessionId" | "reasoning">,
   ) => {
     const events = createAssistantMessageEventStream();
     const push = (event: AssistantMessageEvent) => events.push(event);
@@ -411,7 +413,13 @@ const streamWith =
           Effect.sync(() => onPart(part as unknown as Response.StreamPartEncoded)),
         ),
       ) as Effect.Effect<void, unknown>;
-    const request = round === undefined ? streamed : round(options?.sessionId)(streamed);
+    const request = (round === undefined ? streamed : round(options?.sessionId)(streamed)).pipe(
+      Effect.provideService(ThinkingLevel, options?.reasoning),
+      Effect.provideService(ModelRequest, {
+        sessionId: options?.sessionId,
+        messages: context.messages,
+      }),
+    );
 
     push({ type: "start", partial });
     void run(request, options?.signal).then((exit) => {
