@@ -7,6 +7,11 @@ import * as Effect from "effect/Effect";
 
 const tags = ["unit", "provider:pi"];
 
+type ToolResultMessage = Extract<
+  Parameters<typeof promptOf>[0][number],
+  { readonly role: "toolResult" }
+>;
+
 const answerFrom = (...parts: Response.StreamPartEncoded[]) => {
   const { partial, onPart } = makeAssistant({ api: API, provider: "smart", id: "smart" }, () => {});
   for (const part of parts) onPart(part);
@@ -14,7 +19,7 @@ const answerFrom = (...parts: Response.StreamPartEncoded[]) => {
 };
 
 const replay = (answer: ReturnType<typeof answerFrom>, provider = "smart") =>
-  Prompt.make(promptOf([answer], provider)).content.flatMap((message) =>
+  Prompt.make(promptOf([answer], { provider, input: ["text"] })).content.flatMap((message) =>
     message.role === "assistant"
       ? message.content.map(({ type, options }) => ({ type, options }))
       : [],
@@ -95,6 +100,57 @@ describe("Pi transcript replay", { tags }, () => {
         { type: "text", options: {} },
       ]);
     }),
+  );
+
+  test.effect(
+    "sends the images of a round's results after them, to a model that reads images",
+    () =>
+      Effect.sync(() => {
+        const image = { type: "image" as const, mimeType: "image/png", data: "iVBORw0KGgo=" };
+        const result = (
+          toolCallId: string,
+          ...content: ToolResultMessage["content"]
+        ): ToolResultMessage => ({
+          role: "toolResult",
+          toolCallId,
+          toolName: "read",
+          content,
+          isError: false,
+          timestamp: 0,
+        });
+        const messages = [
+          result("a", { type: "text", text: "logo.png" }, image),
+          result("b", { type: "text", text: "notes" }),
+          { role: "user" as const, content: "And now?", timestamp: 0 },
+          result("c", image),
+        ];
+        const sent = (...input: Array<"text" | "image">) =>
+          Prompt.make(promptOf(messages, { provider: "smart", input })).content.map((message) =>
+            typeof message.content === "string"
+              ? message.content
+              : message.content.map((part) =>
+                  part.type === "tool-result"
+                    ? part.result
+                    : part.type === "text"
+                      ? part.text
+                      : part.type,
+                ),
+          );
+        expect(sent("text", "image")).toEqual([
+          ["logo.png"],
+          ["notes"],
+          ["Attached image(s) from tool result:", "file"],
+          ["And now?"],
+          ["(see attached image)"],
+          ["Attached image(s) from tool result:", "file"],
+        ]);
+        expect(sent("text")).toEqual([
+          ["logo.png\n[image image/png]"],
+          ["notes"],
+          ["And now?"],
+          ["[image image/png]"],
+        ]);
+      }),
   );
 });
 
