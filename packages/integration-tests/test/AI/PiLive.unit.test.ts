@@ -604,3 +604,26 @@ describe("what a Pi conversation has in flight", { tags }, () => {
     }),
   );
 });
+
+describe("Pi conversations stored before signatures named their adapter", { tags }, () => {
+  test.effect("give reasoning and tool calls their metadata back, to their own provider only", () =>
+    Effect.sync(() => {
+      const signed = { anthropic: { info: { type: "thinking" as const, signature: "sig" } } };
+      const thought = { google: { thoughtSignature: "tool-sig" } };
+      const answer = answerFrom();
+      answer.content = [
+        { type: "thinking", thinking: "Hm.", thinkingSignature: JSON.stringify(signed) },
+        {
+          type: "toolCall",
+          id: "call-1",
+          name: "wait",
+          arguments: {},
+          thoughtSignature: JSON.stringify(thought),
+        },
+        { type: "text", text: "Done.", textSignature: JSON.stringify(signed) },
+      ];
+      expect(replay(answer).map(({ options }) => options)).toEqual([signed, thought, {}]);
+      expect(replay(answer, "other").map(({ options }) => options)).toEqual([{}, {}, {}]);
+    }),
+  );
+});
