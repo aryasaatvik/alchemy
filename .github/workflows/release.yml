@@ -34,6 +34,7 @@ jobs:
     uses: ./.github/workflows/engine.yml
 
   build:
+    if: github.repository == 'alchemy-run/alchemy'
     name: Build and pack
     needs: engine
     runs-on: blacksmith-8vcpu-ubuntu-2404
@@ -142,6 +143,7 @@ jobs:
           retention-days: 7
 
   publish:
+    if: github.repository == 'alchemy-run/alchemy'
     name: Publish
     needs: build
     runs-on: ubuntu-latest
