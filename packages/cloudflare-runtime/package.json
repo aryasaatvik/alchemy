@@ -21,6 +21,7 @@
   },
   "files": [
     "src",
+    "!src/**/test/**",
     "dist",
     "NOTICE",
     "THIRD_PARTY_LICENSES.md"
