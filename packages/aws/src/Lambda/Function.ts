@@ -1,16 +1,19 @@
 import { createHash } from "node:crypto";
 import * as logs from "@distilled.cloud/aws/cloudwatch-logs";
 import type { Credentials } from "@distilled.cloud/aws/Credentials";
+import type { Endpoint } from "@distilled.cloud/aws/Endpoint";
 import * as iam from "@distilled.cloud/aws/iam";
 import type { CreateFunctionRequest } from "@distilled.cloud/aws/lambda";
 import * as Lambda from "@distilled.cloud/aws/lambda";
 import { Region } from "@distilled.cloud/aws/Region";
+import type { NodeServices } from "@effect/platform-node/NodeServices";
 import { Unowned, Unresolved, UnresolvedIdentity } from "alchemy/AdoptPolicy";
 import * as Binding from "alchemy/Binding";
 import type * as Bundle from "alchemy/Bundle/Bundle";
 import type { PackageInstall } from "alchemy/Bundle/InstalledPackages";
 import { deepEqual, havePropsChanged, isResolved, stripExportEffects } from "alchemy/Diff";
 import { isScopeEjected, type HttpEffect } from "alchemy/Http";
+import type { Input } from "alchemy/Input";
 import * as Output from "alchemy/Output";
 import { createPhysicalName } from "alchemy/PhysicalName";
 import { Platform, type Main, type PlatformProps } from "alchemy/Platform";
@@ -25,6 +28,7 @@ import {
   readEnvValue,
 } from "alchemy/RuntimeContext";
 import { Stack } from "alchemy/Stack";
+import type { Stage } from "alchemy/Stage";
 import { createInternalTags, createTagsList, hasAlchemyTags, hasTags } from "alchemy/Tags";
 import { buildEventTelemetry } from "alchemy/Telemetry";
 import { sha256 } from "alchemy/Util/sha256";
@@ -32,11 +36,14 @@ import { zipCode } from "alchemy/Util/zip";
 import type * as lambda from "aws-lambda";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
+import * as Config from "effect/Config";
 import * as Context from "effect/Context";
+import type { SecureRandom } from "effect/crypto/SecureRandom";
 import * as Data from "effect/Data";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import type { HttpClient } from "effect/http/HttpClient";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
@@ -46,7 +53,6 @@ import * as Stream from "effect/Stream";
 import type * as rolldown from "rolldown";
 import { Assets } from "../Assets.ts";
 import { AWSEnvironment } from "../Environment.ts";
-import * as IAM from "../IAM/index.ts";
 import type { PolicyDocument, PolicyStatement } from "../IAM/Policy.ts";
 import { syncLogGroupRetention, type LogRetentionConfig } from "../Logs/LogRetention.ts";
 import { managedPolicyArn, partitionOf } from "../Partition.ts";
@@ -67,6 +73,12 @@ import {
   makeFunctionImage,
 } from "./FunctionImage.ts";
 import {
+  functionPolicyStatements,
+  functionLogGroupGuard,
+  renderFunctionPolicy,
+} from "./FunctionPolicy.ts";
+import { reconcileFunctionUrlPermissions } from "./FunctionUrlPermissions.ts";
+import {
   isResponseStreaming,
   makeFunctionHttpHandler,
   RESPONSE_STREAM_ENV,
@@ -82,12 +94,21 @@ import {
 } from "./InvocationDeadline.ts";
 import type { RuntimeAlias } from "./RuntimeAlias.ts";
 import {
+  DefaultRuntimeManagementConfig,
+  isSameRuntimeManagementConfig,
+  managesRuntime,
+  observeRuntimeManagementConfig,
+  syncRuntimeManagementConfig,
+  type RuntimeManagementConfig,
+} from "./RuntimeManagementConfig.ts";
+import {
   deleteSecretEnv,
   parameterArn,
   SECRET_ENV,
   secretEnvParameterName,
   secretEnvStatement,
   splitSecretEnv,
+  transformSecretEnv,
   syncSecretEnv,
 } from "./SecretEnv.ts";
 
@@ -465,6 +486,15 @@ export interface FunctionCommonProps extends PlatformProps {
    */
   reservedConcurrentExecutions?: number;
   /**
+   * Fail before any Lambda mutation when the resolved environment exceeds
+   * this many bytes, measured the way AWS measures its aggregate limit. Set
+   * it below that limit to keep headroom for variables whose values grow
+   * between deploys; a value above it is rejected.
+   *
+   * @default 4096 (AWS's aggregate limit)
+   */
+  maxEnvironmentBytes?: number;
+  /**
    * AWS X-Ray tracing mode for the function.
    *
    * `"Active"` samples and records incoming requests as X-Ray traces and
@@ -539,6 +569,11 @@ export interface FunctionZipProps extends FunctionCommonProps {
   // TODO(sam): use a Layer instead so we can manage Effect platform?
   runtime?: "nodejs22.x" | "nodejs24.x" | "nodejs26.x" | RuntimeAlias;
   /**
+   * Configure how Lambda updates the managed runtime. Manual pins an exact
+   * runtime ARN. Removing an explicit setting restores AWS's Auto mode.
+   */
+  runtimeManagementConfig?: RuntimeManagementConfig;
+  /**
    * Lambda layers to attach — pass an `AWS.Lambda.LayerVersion` resource
    * directly, or a raw layer version ARN (e.g. an AWS-managed layer). Layers
    * are extracted into `/opt` in the order given. Omit or pass `[]` to detach
@@ -590,6 +625,7 @@ export interface FunctionImageProps extends FunctionCommonProps {
   acceleratorMemorySize?: AcceleratorMemorySize;
   handler?: never;
   runtime?: never;
+  runtimeManagementConfig?: never;
   layers?: never;
   build?: never;
   uploadSourceMap?: never;
@@ -634,6 +670,7 @@ interface FunctionPackageValidationProps {
   main?: unknown;
   handler?: unknown;
   runtime?: unknown;
+  runtimeManagementConfig?: unknown;
   layers?: unknown;
   build?: unknown;
   uploadSourceMap?: unknown;
@@ -660,6 +697,7 @@ export const validateFunctionPackageProps = Effect.fn("AWS.Lambda.validateFuncti
       ["main", props.main],
       ["handler", props.handler],
       ["runtime", props.runtime],
+      ["runtimeManagementConfig", props.runtimeManagementConfig],
       ["layers", props.layers],
       ["build", props.build],
       ["uploadSourceMap", props.uploadSourceMap],
@@ -759,6 +797,81 @@ export const toTimeoutSeconds = (timeout: Duration.Duration | undefined): number
   return Number.isFinite(seconds) ? Math.max(1, Math.ceil(seconds)) : undefined;
 };
 
+/**
+ * AWS Lambda's aggregate limit for a function's environment variables,
+ * measured over the JSON-serialized variable map.
+ */
+export const LambdaEnvironmentMaxBytes = 4 * 1024;
+
+export interface LambdaEnvironmentEntrySize {
+  readonly key: string;
+  readonly bytes: number;
+}
+
+/**
+ * Raised before a Lambda mutation when the final environment exceeds AWS's
+ * 4 KiB limit. Carries sizes and keys only, never values.
+ */
+export class LambdaEnvironmentTooLarge extends Data.TaggedError("LambdaEnvironmentTooLarge")<{
+  readonly message: string;
+  readonly sizeBytes: number;
+  readonly limitBytes: number;
+  readonly entryCount: number;
+  readonly largestEntries: ReadonlyArray<LambdaEnvironmentEntrySize>;
+}> {}
+
+const encodedSize = (value: unknown): number =>
+  new TextEncoder().encode(JSON.stringify(value)).byteLength;
+
+/** The UTF-8 size of the compact JSON variable map Lambda measures. */
+export const lambdaEnvironmentSize = (environment: Record<string, unknown> | undefined): number =>
+  encodedSize(envStrings(environment));
+
+/**
+ * Fail before an AWS mutation when the final Lambda environment exceeds
+ * `limitBytes` (at most {@link LambdaEnvironmentMaxBytes}), naming the
+ * largest entries by key.
+ */
+export const validateLambdaEnvironment = (
+  environment: Record<string, unknown> | undefined,
+  limitBytes: number = LambdaEnvironmentMaxBytes,
+): Effect.Effect<void, LambdaEnvironmentTooLarge> => {
+  if (!Number.isInteger(limitBytes) || limitBytes <= 0 || limitBytes > LambdaEnvironmentMaxBytes) {
+    return Effect.die(
+      new RangeError(
+        `maxEnvironmentBytes must be a positive integer no greater than AWS's ${LambdaEnvironmentMaxBytes}-byte limit; received ${limitBytes}.`,
+      ),
+    );
+  }
+  const serialized = envStrings(environment);
+  const sizeBytes = encodedSize(serialized);
+  if (sizeBytes <= limitBytes) return Effect.void;
+
+  const entries = Object.entries(serialized);
+  const largestEntries = entries
+    .map(([key, value]) => ({
+      key,
+      // `{"k":"v"}` minus the enclosing braces
+      bytes: encodedSize({ [key]: value }) - 2,
+    }))
+    .sort((a, b) => b.bytes - a.bytes || a.key.localeCompare(b.key))
+    .slice(0, 20);
+  return Effect.fail(
+    new LambdaEnvironmentTooLarge({
+      sizeBytes,
+      limitBytes,
+      entryCount: entries.length,
+      largestEntries,
+      message:
+        `Lambda environment has ${entries.length} entries totaling ${sizeBytes} bytes; ` +
+        (limitBytes === LambdaEnvironmentMaxBytes
+          ? `AWS limits the aggregate to ${LambdaEnvironmentMaxBytes} bytes. `
+          : `the function's budget is ${limitBytes} bytes of AWS's ${LambdaEnvironmentMaxBytes}. `) +
+        `Largest entries: ${largestEntries.map(({ key, bytes }) => `${key} (${bytes} bytes)`).join(", ")}.`,
+    }),
+  );
+};
+
 export interface Function extends Resource<
   FunctionTypeId,
   FunctionProps,
@@ -791,6 +904,8 @@ export interface Function extends Resource<
       image?: Omit<FunctionImageAttributes, "hash">;
     };
     reservedConcurrentExecutions?: number;
+    /** Managed runtime setting, when explicitly declared. */
+    runtimeManagementConfig?: RuntimeManagementConfig;
     /**
      * Memory allocated to the function, in MB, as observed on the deployed
      * function. Lets `alchemy drift` detect out-of-band changes.
@@ -1047,6 +1162,24 @@ const mergeEventInvokeConfig = (
     } satisfies EventInvokeConfig;
   });
 
+/** Read each known ARN independently of other unresolved invocation settings. */
+const eventInvokeDestinations = (config: unknown): string[] => {
+  if (typeof config !== "object" || config === null || !("destinationConfig" in config)) return [];
+  const destinations = config.destinationConfig;
+  if (typeof destinations !== "object" || destinations === null) return [];
+  return [
+    "OnSuccess" in destinations ? destinations.OnSuccess : undefined,
+    "OnFailure" in destinations ? destinations.OnFailure : undefined,
+  ].flatMap((target) =>
+    typeof target === "object" &&
+    target !== null &&
+    "Destination" in target &&
+    typeof target.Destination === "string"
+      ? [target.Destination]
+      : [],
+  );
+};
+
 /** An event source was used inside a Lambda Web Function. */
 export class EventSourceRequiresFunction extends Data.TaggedError("EventSourceRequiresFunction")<{
   eventSource: string;
@@ -1079,6 +1212,24 @@ export type FunctionServices =
   | AWSEnvironment
   // The host itself, provided to the implementation at runtime (like Cloudflare's Worker).
   | Function;
+
+/**
+ * Services the Lambda bootstrap supplies while a deferred listener
+ * initializes, once per sandbox. Subtracted from the initializer's
+ * requirements.
+ */
+export type FunctionInitServices =
+  | Scope.Scope
+  | NodeServices
+  | HttpClient
+  | FunctionServices
+  | Endpoint
+  | SecureRandom
+  | Stack
+  | Stage;
+
+/** Services the Lambda dispatcher supplies to every invocation. */
+export type FunctionInvocationServices = Scope.Scope | HandlerContext | RuntimeContext;
 
 export type FunctionShape = Main<FunctionServices>;
 
@@ -1116,6 +1267,11 @@ export const normalizeFunctionUrl = (
  * Dockerfile into a Lambda container image. In both modes Alchemy creates the
  * execution role and applies bindings; image mode additionally owns the
  * private ECR repository and Lambda pull policy.
+ *
+ * Resolved binding grants are compacted without widening any action/resource
+ * pair, and the binding policy plus the log-group guard share a conservative
+ * 10,240-byte inline-policy budget checked before the role's policies are
+ * written.
  *
  * Zip-packaged functions can be defined in two ways:
  *
@@ -1673,17 +1829,23 @@ export const Function: Platform<
   Function,
   FunctionServices,
   FunctionShape,
-  FunctionContext,
+  FunctionContext<FunctionInitServices, FunctionInvocationServices>,
   {},
-  FunctionZipProps
+  FunctionZipProps,
+  unknown
 > &
   LookupMethod<Function> = Platform(FunctionTypeId, {
   // The custom-domain front door integrates the Function's own ARN, so it
   // composes AFTER the Function resource is declared.
   onCreate: (resource, props) =>
     composeFunctionDomain(resource as Function, (props as FunctionProps | undefined)?.domain),
-  createRuntimeContext: (id: string): FunctionContext => {
-    const listeners: Effect.Effect<FunctionListener>[] = [];
+  createRuntimeContext: (
+    id: string,
+  ): FunctionContext<FunctionInitServices, FunctionInvocationServices> => {
+    const listeners: {
+      init: Effect.Effect<FunctionListener>;
+      services: Context.Context<never>;
+    }[] = [];
     const env: Record<string, any> = {};
 
     const ctx = {
@@ -1707,27 +1869,43 @@ export const Function: Platform<
         readEnvValue<T>(key),
       serve: (handler: HttpEffect) =>
         // A timeout reading the invocation fails the listener; the @ts-ignore accepts that.
-        /* oxlint-disable effecttsgo/missing-effect-error */
         ctx.listen(
           // @ts-ignore
           Effect.map(isResponseStreaming, (responseStream) =>
             makeFunctionHttpHandler(handler, { responseStream }),
           ),
         ),
-      /* oxlint-enable effecttsgo/missing-effect-error */
       listen: ((handler: FunctionListener | Effect.Effect<FunctionListener>) =>
-        Effect.sync(() =>
-          Effect.isEffect(handler)
-            ? listeners.push(handler)
-            : listeners.push(Effect.succeed(handler)),
-        )) as any as FunctionContext["listen"],
+        // Services provided around `listen`/`serve` have to be there when a
+        // deferred listener initializes and when its handler runs. Scope,
+        // invocation metadata and the layer memo map belong to that
+        // execution, so they are not frozen from registration.
+        Effect.contextWith((context) =>
+          Effect.sync(() => {
+            listeners.push({
+              init: Effect.isEffect(handler) ? handler : Effect.succeed(handler),
+              services: Context.omit(Scope.Scope, HandlerContext, Layer.CurrentMemoMap)(context),
+            });
+          }),
+        )) as any as FunctionContext<FunctionInitServices, FunctionInvocationServices>["listen"],
       exports: Effect.sync(() => ({
         // construct an Effect that produces the Function's entrypoint
         // Effect<(event, context) => Promise<any>>
         handler: Effect.gen(function* () {
-          const handlers = yield* Effect.all(listeners, {
-            concurrency: "unbounded",
-          });
+          // Deferred listeners initialize once per sandbox. Merge what was
+          // captured at registration onto this fiber so the instance Scope
+          // stays the execution scope.
+          const handlers = yield* Effect.forEach(
+            listeners,
+            ({ init, services: registered }) =>
+              Effect.contextWith((current: Context.Context<never>) =>
+                init.pipe(
+                  Effect.provideContext(Context.merge(current, registered)),
+                  Effect.map((handler) => ({ handler, services: registered })),
+                ),
+              ),
+            { concurrency: "unbounded" },
+          );
           // Sandbox-lifetime services, captured so each invocation can
           // build its telemetry exporters and run the handler effect
           // against the same context the init phase saw (mirrors
@@ -1735,7 +1913,8 @@ export const Function: Platform<
           // user `Effect.provide`s inside a handler builds per invocation.
           const services = Context.omit(Layer.CurrentMemoMap)(yield* Effect.context<never>());
           const dispatch = async (event: any, context: lambda.Context): Promise<any> => {
-            for (const handler of handlers) {
+            for (const { handler, services: registered } of handlers) {
+              const handlerServices = Context.merge(services, registered);
               const eff = handler(event);
               if (Effect.isEffect(eff)) {
                 // Each invocation gets a fresh request scope, matching the
@@ -1770,12 +1949,16 @@ export const Function: Platform<
                       // buffered spans/logs/metrics flush when it settles
                       // below.
                       Layer.effectContext(
-                        buildEventTelemetry(services, scope, (ctx as FunctionContext).telemetry),
+                        buildEventTelemetry(
+                          handlerServices,
+                          scope,
+                          (ctx as FunctionContext).telemetry,
+                        ),
                       ),
                     ),
                   ),
                   Effect.tap(Effect.logDebug),
-                  Effect.runPromiseExitWith(services),
+                  Effect.runPromiseExitWith(handlerServices),
                 );
                 if (!isScopeEjected(scope)) {
                   // The HttpMiddleware tracer ends the request's root span
@@ -1788,7 +1971,7 @@ export const Function: Platform<
                       log: "Warn",
                       message: "Lambda invocation scope close failed",
                     }),
-                    Effect.runPromiseWith(services),
+                    Effect.runPromiseWith(handlerServices),
                   );
                 }
                 if (deadline.fired) {
@@ -1817,33 +2000,9 @@ export const Function: Platform<
   },
 });
 
-/**
- * What the function's role needs to deliver async invocation records to a
- * destination: Lambda sends them as the role, so without these a configured
- * `OnFailure` queue silently receives nothing.
- */
-const destinationStatements = (arn: string): IAM.PolicyStatement[] => {
-  const service = arn.split(":")[2];
-  switch (service) {
-    case "sqs":
-      return [{ Effect: "Allow", Action: ["sqs:SendMessage"], Resource: [arn] }];
-    case "sns":
-      return [{ Effect: "Allow", Action: ["sns:Publish"], Resource: [arn] }];
-    case "lambda":
-      return [{ Effect: "Allow", Action: ["lambda:InvokeFunction"], Resource: [arn] }];
-    case "events":
-      return [{ Effect: "Allow", Action: ["events:PutEvents"], Resource: [arn] }];
-    case "s3":
-      return [
-        { Effect: "Allow", Action: ["s3:ListBucket"], Resource: [arn] },
-        { Effect: "Allow", Action: ["s3:PutObject"], Resource: [`${arn}/*`] },
-      ];
-    default:
-      return [];
-  }
-};
-
-export const FunctionProvider = () =>
+export const FunctionProvider = (options?: {
+  readonly transformEnvironment?: (environment: Record<string, string>) => Record<string, string>;
+}) =>
   Provider.effect(
     Function,
     Effect.gen(function* () {
@@ -1885,6 +2044,16 @@ export const FunctionProvider = () =>
           };
         });
 
+      const bindingEnvironment = (
+        bindings: readonly (ResourceBinding<Function["Binding"]> & { action?: string })[],
+      ) => {
+        const env: Record<string, unknown> = {};
+        for (const binding of bindings) {
+          if (binding.action !== "delete") Object.assign(env, binding.data?.env);
+        }
+        return env;
+      };
+
       const attachBindings = Effect.fn(function* ({
         roleName,
         policyName,
@@ -1914,17 +2083,11 @@ export const FunctionProvider = () =>
             .reduce((acc, env) => ({ ...acc, ...env }), {}),
           ...userEnv,
         };
-        const policyStatements = activeBindings.flatMap(
-          (binding) =>
-            binding?.data?.policyStatements?.map((stmt: IAM.PolicyStatement) => ({
-              ...stmt,
-              Sid: stmt.Sid?.replace(/[^A-Za-z0-9]+/gi, ""),
-            })) ?? [],
-        );
+        const { accountId, region } = yield* AWSEnvironment.current;
+        const policyStatements = functionPolicyStatements(bindings, destinations);
         // A secret env value lives in the function's SSM parameter, which
         // its role reads at start.
         if (Object.values(env).some(Redacted.isRedacted)) {
-          const { accountId, region } = yield* AWSEnvironment.current;
           policyStatements.push(
             secretEnvStatement(
               parameterArn(
@@ -1936,10 +2099,10 @@ export const FunctionProvider = () =>
             ),
           );
         }
-        policyStatements.push(
-          ...destinations
-            .flatMap(destinationStatements)
-            .map((stmt) => ({ ...stmt, Sid: undefined })),
+        const { document } = yield* renderFunctionPolicy(
+          roleName,
+          policyStatements,
+          functionLogGroupGuard(region, accountId, functionName),
         );
         // VPC attachments requested through the binding channel (DECISION
         // #5) — set-union across bindings; merged with the `vpc` prop in
@@ -1965,14 +2128,11 @@ export const FunctionProvider = () =>
           ).values(),
         ];
 
-        if (policyStatements.length > 0) {
+        if (document !== undefined) {
           yield* iam.putRolePolicy({
             RoleName: roleName,
             PolicyName: policyName,
-            PolicyDocument: JSON.stringify({
-              Version: "2012-10-17",
-              Statement: policyStatements,
-            } satisfies IAM.PolicyDocument),
+            PolicyDocument: document,
           });
         } else {
           yield* iam
@@ -1983,7 +2143,7 @@ export const FunctionProvider = () =>
             .pipe(Effect.catchTag("NoSuchEntityException", () => Effect.void));
         }
 
-        return { env, vpc, fileSystemConfigs };
+        return { vpc, fileSystemConfigs };
       });
 
       /**
@@ -1998,7 +2158,7 @@ export const FunctionProvider = () =>
         const { plain, secret } = splitSecretEnv(env);
         const ref = yield* syncSecretEnv(
           secretEnvParameterName(functionName),
-          secret,
+          transformSecretEnv(secret, options?.transformEnvironment),
           `Secret environment of the Lambda function ${functionName}`,
         );
         return ref === undefined ? plain : { ...plain, [SECRET_ENV]: ref };
@@ -2140,16 +2300,7 @@ export const FunctionProvider = () =>
         functionName: string;
       }) {
         const { accountId, region } = yield* AWSEnvironment.current;
-        const document = JSON.stringify({
-          Version: "2012-10-17",
-          Statement: [
-            {
-              Effect: "Deny",
-              Action: "logs:CreateLogGroup",
-              Resource: `arn:${partitionOf(region)}:logs:${region}:${accountId}:log-group:/aws/lambda/${functionName}:*`,
-            },
-          ],
-        });
+        const document = functionLogGroupGuard(region, accountId, functionName);
         const observed = yield* iam
           .getRolePolicy({ RoleName: roleName, PolicyName: logGroupGuardPolicyName })
           .pipe(
@@ -2334,6 +2485,35 @@ export const FunctionProvider = () =>
         normalizeFunctionUrl(url)?.invokeMode === "RESPONSE_STREAM"
           ? { [RESPONSE_STREAM_ENV]: "true" }
           : {};
+
+      const prepareEnvironment = (
+        id: string,
+        news: FunctionProps,
+        env: Record<string, unknown> | undefined,
+      ) =>
+        Effect.gen(function* () {
+          const strings = envStrings(env);
+          const runtimeEnv = isFunctionImageProps(news)
+            ? strings
+            : withNodeSourceMaps(strings, news);
+          const { accountId } = yield* AWSEnvironment.current;
+          const timeout = yield* lambdaTimeoutOf({
+            id,
+            timeout: news.timeout,
+            timeoutMargin: news.timeoutMargin,
+            interrupt: interruptsAtTimeout(news),
+          });
+          const hostEnvironment = {
+            ...runtimeEnv,
+            ...alchemyEnv,
+            ALCHEMY_AWS_ACCOUNT_ID: accountId,
+            ...timeoutGraceEnv(timeout.graceMs),
+            ...responseStreamEnv(news.functionUrl),
+          };
+          const variables = options?.transformEnvironment?.(hostEnvironment) ?? hostEnvironment;
+          yield* validateLambdaEnvironment(variables, news.maxEnvironmentBytes);
+          return { variables, timeoutSeconds: timeout.timeoutSeconds };
+        });
 
       const retryFunctionMutation = Effect.retry({
         while: (e: any) =>
@@ -2705,7 +2885,7 @@ export const FunctionProvider = () =>
         news,
         roleArn,
         code,
-        env,
+        environment,
         functionName,
         preferUpdate,
         fileSystemConfigs,
@@ -2717,7 +2897,7 @@ export const FunctionProvider = () =>
         news: FunctionProps;
         roleArn: string;
         code: FunctionDeploymentCode;
-        env: Record<string, string> | undefined;
+        environment: { variables: Record<string, string>; timeoutSeconds: number };
         functionName: string;
         preferUpdate?: boolean;
         // Resolved EFS mounts. `undefined` leaves the function's existing
@@ -2782,14 +2962,6 @@ export const FunctionProvider = () =>
           } as const;
         });
         const codeLocation = yield* resolveCodeLocation;
-        const runtimeEnv = isFunctionImageProps(news) ? env : withNodeSourceMaps(env, news);
-        const lambdaTimeout = yield* lambdaTimeoutOf({
-          id,
-          timeout: news.timeout,
-          timeoutMargin: news.timeoutMargin,
-          interrupt: interruptsAtTimeout(news),
-        });
-
         // Unresolved while precreating a stub inside a dependency cycle;
         // reconcile attaches the capacity provider once it resolves.
         const capacityProviderArn = resolvedCapacityProviderArn(news);
@@ -2852,16 +3024,14 @@ export const FunctionProvider = () =>
           // are built here from the env prop, the bindings and Alchemy's own.
           Environment: {
             Variables: Object.fromEntries(
-              Object.entries({
-                ...runtimeEnv,
-                ...alchemyEnv,
-                ...timeoutGraceEnv(lambdaTimeout.graceMs),
-                ...responseStreamEnv(news.functionUrl),
-              }).map(([key, value]) => [key, Redacted.make(value)]),
+              Object.entries(environment.variables).map(([key, value]) => [
+                key,
+                Redacted.make(value),
+              ]),
             ),
           },
           Tags: tags,
-          Timeout: lambdaTimeout.timeoutSeconds,
+          Timeout: environment.timeoutSeconds,
           // Always explicit so removing the `tracing` prop converges back to
           // the AWS default on update.
           TracingConfig: { Mode: news.tracing ?? "PassThrough" },
@@ -2991,107 +3161,6 @@ export const FunctionProvider = () =>
         }
       });
 
-      const publicUrlAccessStatementId = "FunctionURLAllowPublicAccess";
-      const publicUrlInvokeStatementId = "FunctionURLAllowPublicInvoke";
-
-      interface ResourcePolicyStatement {
-        Sid?: string;
-        Effect?: string;
-        Principal?: unknown;
-        Action?: unknown;
-        Condition?: Record<string, Record<string, unknown>>;
-      }
-
-      /** The statements of the function's resource policy, keyed by statement ID. */
-      const observePolicyStatements = Effect.fn(function* (
-        functionName: string,
-        qualifier: string | undefined,
-      ) {
-        const { Policy } = yield* Lambda.getPolicy({
-          FunctionName: functionName,
-          Qualifier: qualifier,
-        }).pipe(Effect.catchTag("ResourceNotFoundException", () => Effect.succeed({ Policy: "" })));
-        const statements = yield* Effect.try(
-          () =>
-            (JSON.parse(Policy || "{}") as { Statement?: ResourcePolicyStatement[] }).Statement ??
-            [],
-        ).pipe(Effect.orElseSucceed((): ResourcePolicyStatement[] => []));
-        return new Map(statements.map((statement) => [statement.Sid, statement]));
-      });
-
-      const publicUrlPermissions = (functionName: string, qualifier: string | undefined) => [
-        {
-          request: {
-            FunctionName: functionName,
-            Qualifier: qualifier,
-            StatementId: publicUrlAccessStatementId,
-            Action: "lambda:InvokeFunctionUrl",
-            Principal: "*",
-            FunctionUrlAuthType: "NONE",
-          } satisfies Lambda.AddPermissionRequest,
-          condition: ["StringEquals", "lambda:FunctionUrlAuthType", "NONE"] as const,
-        },
-        {
-          request: {
-            FunctionName: functionName,
-            Qualifier: qualifier,
-            StatementId: publicUrlInvokeStatementId,
-            Action: "lambda:InvokeFunction",
-            Principal: "*",
-            InvokedViaFunctionUrl: true,
-          } satisfies Lambda.AddPermissionRequest,
-          condition: ["Bool", "lambda:InvokedViaFunctionUrl", "true"] as const,
-        },
-      ];
-
-      const removePermission = (permission: Lambda.AddPermissionRequest) =>
-        Lambda.removePermission({
-          FunctionName: permission.FunctionName,
-          Qualifier: permission.Qualifier,
-          StatementId: permission.StatementId,
-        }).pipe(
-          retryFunctionMutation,
-          Effect.catchTag("ResourceNotFoundException", () => Effect.void),
-        );
-
-      // Lambda rejects concurrent writes to one function's policy, and a
-      // failed write must not leave the other statement removed, so the two
-      // statements are written one at a time and only when they differ.
-      const removePublicFunctionUrlPermissions = Effect.fn(function* (
-        functionName: string,
-        qualifier: string | undefined,
-      ) {
-        const observed = yield* observePolicyStatements(functionName, qualifier);
-        for (const { request } of publicUrlPermissions(functionName, qualifier)) {
-          if (observed.has(request.StatementId)) yield* removePermission(request);
-        }
-      });
-
-      const upsertPublicFunctionUrlPermissions = Effect.fn(function* (
-        functionName: string,
-        qualifier: string | undefined,
-      ) {
-        const observed = yield* observePolicyStatements(functionName, qualifier);
-        for (const { request, condition } of publicUrlPermissions(functionName, qualifier)) {
-          const statement = observed.get(request.StatementId);
-          const [operator, key, value] = condition;
-          if (
-            statement?.Effect === "Allow" &&
-            statement.Principal === request.Principal &&
-            statement.Action === request.Action &&
-            statement.Condition?.[operator]?.[key] === value
-          ) {
-            continue;
-          }
-          if (statement) yield* removePermission(request);
-          yield* Lambda.addPermission(request).pipe(
-            retryFunctionMutation,
-            // Added by a concurrent reconcile of the same function.
-            Effect.catchTag("ResourceConflictException", () => Effect.void),
-          );
-        }
-      });
-
       const deleteFunctionUrl = Effect.fn(function* (
         functionName: string,
         qualifier: string | undefined,
@@ -3104,10 +3173,8 @@ export const FunctionProvider = () =>
           retryFunctionMutation,
           Effect.catchTag("ResourceNotFoundException", () => Effect.void),
         );
-        yield* Effect.all([
-          deleteUrlConfig,
-          removePublicFunctionUrlPermissions(functionName, qualifier),
-        ]);
+        yield* deleteUrlConfig;
+        yield* reconcileFunctionUrlPermissions(functionName, qualifier, undefined);
         yield* Effect.logDebug(`deleted function url config ${functionName}`);
       });
 
@@ -3149,7 +3216,7 @@ export const FunctionProvider = () =>
             Cors: desired.cors ?? (shouldClearCors ? {} : undefined),
             InvokeMode: desired.invokeMode,
           } satisfies Lambda.CreateFunctionUrlConfigRequest | Lambda.UpdateFunctionUrlConfigRequest;
-          const { FunctionUrl } = yield* Lambda.createFunctionUrlConfig(config).pipe(
+          const { FunctionUrl, FunctionArn } = yield* Lambda.createFunctionUrlConfig(config).pipe(
             Effect.catchTag("ResourceConflictException", () =>
               // An omitted Cors leaves the URL's CORS as-is; clear it so CORS
               // added out-of-band is removed.
@@ -3158,11 +3225,11 @@ export const FunctionProvider = () =>
             retryFunctionMutation,
           );
 
-          if (desired.authType === "NONE") {
-            yield* upsertPublicFunctionUrlPermissions(functionName, qualifier);
-          } else {
-            yield* removePublicFunctionUrlPermissions(functionName, qualifier);
-          }
+          yield* reconcileFunctionUrlPermissions(
+            functionName,
+            qualifier,
+            desired.authType === "NONE" ? FunctionArn : undefined,
+          );
 
           yield* Effect.logDebug(`created function url config ${functionName}`);
           return FunctionUrl;
@@ -3285,10 +3352,12 @@ export const FunctionProvider = () =>
         functionName,
         functionArn,
         alias,
+        runtimeManagementConfig,
       }: {
         functionName: string;
         functionArn: string;
         alias: string;
+        runtimeManagementConfig?: RuntimeManagementConfig;
       }) {
         const deleteHint = `Delete versions no alias serves (\`aws lambda list-versions-by-function --function-name ${functionName}\`, then \`aws lambda delete-function --function-name ${functionName} --qualifier <version>\`)`;
         const published = yield* Lambda.publishVersion({ FunctionName: functionName }).pipe(
@@ -3315,6 +3384,14 @@ export const FunctionProvider = () =>
           }),
         );
         const version = published.Version!;
+        // Lambda versions have their own runtime configuration.
+        if (runtimeManagementConfig !== undefined) {
+          yield* syncRuntimeManagementConfig({
+            functionName,
+            qualifier: version,
+            desired: runtimeManagementConfig,
+          });
+        }
         const desired = {
           FunctionName: functionName,
           Name: alias,
@@ -3413,6 +3490,43 @@ export const FunctionProvider = () =>
 
       return {
         stables: ["functionArn", "functionName", "roleName", "qualifiedArn", "aliasName"],
+        validate: Effect.fn(function* ({ fqn, news, bindings, output }) {
+          if (!Array.isArray(bindings)) return;
+          const destinations =
+            typeof news === "object" && news !== null && "eventInvokeConfig" in news
+              ? eventInvokeDestinations(news.eventInvokeConfig)
+              : [];
+          // Environment and mount values can be unresolved independently of IAM grants.
+          const grants: Input<ResourceBinding<Function["Binding"]>[]> = bindings.map((binding) => {
+            if (Output.isOutput(binding) || Effect.isEffect(binding) || Config.isConfig(binding))
+              return binding;
+            const data = binding.data;
+            if (Output.isOutput(data) || Effect.isEffect(data) || Config.isConfig(data))
+              return binding;
+            if (
+              (!("action" in binding) || binding.action !== "delete") &&
+              data &&
+              "eventInvokeConfig" in data
+            ) {
+              destinations.push(...eventInvokeDestinations(data.eventInvokeConfig));
+            }
+            return { ...binding, data: { policyStatements: data?.policyStatements } };
+          });
+          if (!isResolved<ResourceBinding<Function["Binding"]>[]>(grants)) return;
+          const { accountId, region } = yield* AWSEnvironment.current;
+          const functionName =
+            typeof news === "object" &&
+            news !== null &&
+            "functionName" in news &&
+            typeof news.functionName === "string"
+              ? news.functionName
+              : (output?.functionName ?? "x".repeat(64));
+          yield* renderFunctionPolicy(
+            output?.roleName ?? `${fqn} execution role (physical name pending)`,
+            functionPolicyStatements(grants, destinations),
+            functionLogGroupGuard(region, accountId, functionName),
+          );
+        }),
         diff: Effect.fn(function* ({ id, olds, news: desired, output, oldBindings, newBindings }) {
           const news = stripExportEffects(desired);
           if (!isResolved(news)) return;
@@ -3526,6 +3640,19 @@ export const FunctionProvider = () =>
           if (olds.reservedConcurrentExecutions !== news.reservedConcurrentExecutions) {
             return { action: "update" };
           }
+          if (
+            !isFunctionImageProps(news) &&
+            managesRuntime(news.runtimeManagementConfig, olds.runtimeManagementConfig)
+          ) {
+            const desired = news.runtimeManagementConfig ?? DefaultRuntimeManagementConfig;
+            const observed = yield* observeRuntimeManagementConfig(
+              output.functionName,
+              news.alias ? output.version : undefined,
+            );
+            if (!isSameRuntimeManagementConfig(observed, desired)) {
+              return { action: "update" };
+            }
+          }
           // `layers` accepts a LayerVersion resource or a raw ARN, and the
           // two forms are structurally different props even when they name
           // the same layer. Compare them normalized so switching between the
@@ -3534,6 +3661,7 @@ export const FunctionProvider = () =>
           const normalizeLayers = (props: FunctionProps) => ({
             ...props,
             layers: (props.layers ?? []).map(layerVersionArnOf),
+            runtimeManagementConfig: undefined,
           });
           if (!havePropsChanged(normalizeLayers(olds), normalizeLayers(news))) {
             // Bindings (env / policies from `bind`) are not props. An explicit
@@ -3584,6 +3712,11 @@ export const FunctionProvider = () =>
           const reservedConcurrentExecutions = yield* getReservedConcurrentExecutions(
             fn.FunctionName,
           );
+          const runtimeManagementConfig =
+            fn.PackageType !== "Image" &&
+            managesRuntime(olds?.runtimeManagementConfig, output?.runtimeManagementConfig)
+              ? yield* observeRuntimeManagementConfig(fn.FunctionName, alias?.FunctionVersion)
+              : undefined;
           // Reuse the persisted output where we have it (e.g. code hash) so
           // diff doesn't see drift it can't reconstruct from the API.
           const attrs = {
@@ -3603,6 +3736,7 @@ export const FunctionProvider = () =>
               observed: result?.Code,
             }),
             reservedConcurrentExecutions,
+            runtimeManagementConfig,
           } satisfies Function["Attributes"];
           return (yield* hasAlchemyTags(id, tagsResult)) ? attrs : Unowned(attrs);
         }),
@@ -3723,6 +3857,8 @@ export const FunctionProvider = () =>
           const { accountId, region } = yield* AWSEnvironment.current;
           const { roleName, functionName, roleArn } = yield* createNames(id, news.functionName);
 
+          const environment = yield* prepareEnvironment(id, news, undefined);
+
           const prepared = yield* Effect.gen(function* () {
             const role = yield* createRoleIfNotExists({
               id,
@@ -3743,15 +3879,14 @@ export const FunctionProvider = () =>
               session,
             });
 
-            // A layer ARN from this dependency cycle may still be unresolved.
-            // Reconcile attaches the resolved layers after the stub exists.
+            // A layer in this cycle may still be unresolved. Reconcile attaches it.
             yield* createOrUpdateFunction({
               id,
               news,
               roleArn: role.Role.Arn,
               code: prepared.deployment,
               functionName,
-              env: alchemyEnv,
+              environment,
               session,
               // `observe` (or `read`) has already admitted an existing function.
               preferUpdate: true,
@@ -3765,9 +3900,18 @@ export const FunctionProvider = () =>
           // Consumers in a cycle with this Function wire the alias before
           // reconcile runs, so the alias must already exist (serving the
           // stub until reconcile advances it).
+          const runtimeManagementConfig =
+            !isFunctionImageProps(news) && isResolved(news.runtimeManagementConfig)
+              ? news.runtimeManagementConfig
+              : undefined;
           const alias =
             typeof news.alias === "string"
-              ? yield* syncAlias({ functionName, functionArn, alias: news.alias })
+              ? yield* syncAlias({
+                  functionName,
+                  functionArn,
+                  alias: news.alias,
+                  runtimeManagementConfig,
+                })
               : undefined;
 
           return {
@@ -3782,23 +3926,54 @@ export const FunctionProvider = () =>
             roleArn,
           };
         }),
-        reconcile: Effect.fn(
-          function* ({ id, news, olds, bindings, output, session }) {
-            yield* validateFunctionPackageProps(id, news);
-            if (isFunctionImageProps(news)) {
-              yield* decodeFunctionImageSource(id, news.image);
-            }
-            const { partition } = yield* AWSEnvironment.current;
-            const generated = yield* createNames(id, news.functionName);
-            // Prefer the deployed identifiers: regenerating would target
-            // different physical resources if the generator's output for this
-            // id ever drifts. (An explicit functionName change arrives here as
-            // a fresh replacement instance with no output.)
-            const functionName = output?.functionName ?? generated.functionName;
-            const roleName = output?.roleName ?? generated.roleName;
-            const functionArn = output?.functionArn ?? generated.functionArn;
-            const policyName = generated.policyName;
+        reconcile: Effect.fn(function* ({ id, news, olds, bindings, output, session }) {
+          yield* validateFunctionPackageProps(id, news);
+          if (isFunctionImageProps(news)) {
+            yield* decodeFunctionImageSource(id, news.image);
+          }
+          const env: Record<string, unknown> = {
+            ...bindingEnvironment(bindings),
+            ...news.env,
+          };
+          // Check the environment's budget before any mutation. Secret values
+          // move to the function's SSM parameter, so only the plain part counts.
+          yield* prepareEnvironment(id, news, splitSecretEnv(env).plain);
+          const { partition } = yield* AWSEnvironment.current;
+          const generated = yield* createNames(id, news.functionName);
+          // Prefer the deployed identifiers: regenerating would target
+          // different physical resources if the generator's output for this
+          // id ever drifts. (An explicit functionName change arrives here as
+          // a fresh replacement instance with no output.)
+          const functionName = output?.functionName ?? generated.functionName;
+          const roleName = output?.roleName ?? generated.roleName;
+          const functionArn = output?.functionArn ?? generated.functionArn;
+          const policyName = generated.policyName;
 
+          // The prop and every binding's request converge on one config.
+          const invokeConfig = yield* mergeEventInvokeConfig(
+            news.eventInvokeConfig,
+            bindings.flatMap(
+              (binding: ResourceBinding<Function["Binding"]> & { action?: string }) =>
+                binding.action !== "delete" && binding.data?.eventInvokeConfig
+                  ? [binding.data.eventInvokeConfig]
+                  : [],
+            ),
+          );
+          const destinations = eventInvokeDestinations(invokeConfig);
+
+          // The binding policy and the log-group guard share the execution
+          // role's inline-policy budget, so reject an oversized grant set
+          // before the first IAM write instead of failing part-way through.
+          const { accountId, region } = yield* AWSEnvironment.current;
+          yield* renderFunctionPolicy(
+            roleName,
+            functionPolicyStatements(bindings, destinations),
+            functionLogGroupGuard(region, accountId, functionName),
+          );
+
+          // The first create can leave resources behind only after validation
+          // passes and the execution role is provisioned.
+          return yield* Effect.gen(function* () {
             // State is only a cache: the execution role may have been removed
             // out-of-band (or by a previously interrupted cleanup) while the
             // function output remains persisted. Always observe/ensure the
@@ -3815,32 +3990,16 @@ export const FunctionProvider = () =>
             yield* syncLogGroupGuard({ roleName, functionName });
             yield* ensureLogGroup({ id, functionName, retention: news.logging?.retention });
 
-            // The prop and every binding's request converge on one config.
-            const invokeConfig = yield* mergeEventInvokeConfig(
-              news.eventInvokeConfig,
-              bindings.flatMap(
-                (binding: ResourceBinding<Function["Binding"]> & { action?: string }) =>
-                  binding.action !== "delete" && binding.data?.eventInvokeConfig
-                    ? [binding.data.eventInvokeConfig]
-                    : [],
-              ),
-            );
-            const {
-              env,
-              vpc: bindingVpc,
-              fileSystemConfigs: bindingFileSystemConfigs,
-            } = yield* attachBindings({
-              roleName,
-              policyName,
-              functionArn,
-              functionName,
-              bindings,
-              userEnv: news.env,
-              destinations: [
-                invokeConfig?.destinationConfig?.OnSuccess?.Destination,
-                invokeConfig?.destinationConfig?.OnFailure?.Destination,
-              ].filter((arn): arn is string => typeof arn === "string"),
-            });
+            const { vpc: bindingVpc, fileSystemConfigs: bindingFileSystemConfigs } =
+              yield* attachBindings({
+                roleName,
+                policyName,
+                functionArn,
+                functionName,
+                bindings,
+                userEnv: news.env,
+                destinations,
+              });
 
             // Both VPC paths (the `vpc` prop and binding-channel requests)
             // converge on one Lambda VPC config: set-union of subnets and
@@ -3936,7 +4095,11 @@ export const FunctionProvider = () =>
               news,
               roleArn,
               code: prepared.deployment,
-              env: envStrings(yield* separateSecretEnv(functionName, env)),
+              environment: yield* prepareEnvironment(
+                id,
+                news,
+                yield* separateSecretEnv(functionName, env),
+              ),
               functionName,
               // On update an omitted VpcConfig means "leave as-is"; detach
               // explicitly so a VPC attached out-of-band is removed. Managed
@@ -4008,11 +4171,27 @@ export const FunctionProvider = () =>
               reservedConcurrentExecutions: news.reservedConcurrentExecutions,
             });
 
+            const runtimeManagementConfig =
+              !isFunctionImageProps(news) &&
+              managesRuntime(
+                news.runtimeManagementConfig,
+                olds?.runtimeManagementConfig ?? output?.runtimeManagementConfig,
+              )
+                ? yield* syncRuntimeManagementConfig({
+                    functionName,
+                    desired: news.runtimeManagementConfig,
+                  })
+                : undefined;
             // With an alias, every consumer invokes the alias: publish the
             // settled code as a version and advance the alias before the URL
             // and async-invoke config are attached to it.
             const alias = news.alias
-              ? yield* syncAlias({ functionName, functionArn, alias: news.alias })
+              ? yield* syncAlias({
+                  functionName,
+                  functionArn,
+                  alias: news.alias,
+                  runtimeManagementConfig,
+                })
               : undefined;
             const previousAlias = output?.aliasName;
 
@@ -4089,20 +4268,18 @@ export const FunctionProvider = () =>
               roleArn,
               code: prepared.attributes,
               reservedConcurrentExecutions,
+              runtimeManagementConfig:
+                news.runtimeManagementConfig === undefined ? undefined : runtimeManagementConfig,
               ...observed,
             };
-          },
-          // With no output this is a first create: one that fails before the
-          // function exists must not strand its role and log group.
-          (effect, { id, news, output }) =>
-            output === undefined
-              ? effect.pipe(
-                  Effect.onError(() =>
-                    releaseFailedCreate({ id, functionName: news.functionName }),
-                  ),
-                )
-              : effect,
-        ),
+          }).pipe(
+            Effect.onError(() =>
+              output === undefined
+                ? releaseFailedCreate({ id, functionName: news.functionName })
+                : Effect.void,
+            ),
+          );
+        }),
         delete: Effect.fn(function* ({ output }) {
           // The managed policies go before the function, so it can no longer
           // create a log group once it is deleted.

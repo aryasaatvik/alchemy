@@ -12856,6 +12856,9 @@ importers:
       '@aws-sdk/client-sqs':
         specifier: 3.984.0
         version: 3.984.0
+      '@aws/durable-execution-sdk-js':
+        specifier: 2.6.0
+        version: 2.6.0
       '@cloudflare/containers':
         specifier: 'catalog:'
         version: 0.3.7
@@ -36971,7 +36974,6 @@ snapshots:
       '@smithy/node-http-handler': 4.12.1
       '@smithy/types': 4.19.0
       tslib: 2.8.1
-    optional: true
 
   '@aws-sdk/client-lambda@3.984.0':
     dependencies:
@@ -37484,7 +37486,6 @@ snapshots:
   '@aws/durable-execution-sdk-js@2.6.0':
     dependencies:
       '@aws-sdk/client-lambda': 3.1108.0
-    optional: true
 
   '@aws/lambda-invoke-store@0.3.0': {}
 

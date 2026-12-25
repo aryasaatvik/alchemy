@@ -37,6 +37,7 @@
  */
 
 import { Artifacts } from "alchemy/Artifacts";
+import { immutableRun } from "alchemy/Bundle/Bundle";
 import { diffBindings, havePropsChanged, isResolved, stripEffects } from "alchemy/Diff";
 import { canonicalHash } from "alchemy/Local/LocalProvider";
 import * as RpcProvider from "alchemy/Local/RpcProvider";
@@ -274,6 +275,7 @@ export const makeDevWatchProvider = <
     providersUrl,
     Effect.gen(function* () {
       const scope = yield* Effect.scope;
+      const immutable = yield* immutableRun.pipe(Effect.orDie);
       const ambient = yield* Effect.context<never>();
 
       // The floci override context (emulator endpoint, dummy credentials,
@@ -389,6 +391,9 @@ export const makeDevWatchProvider = <
           attrs,
         };
         watches.set(input.id, entry);
+        // The live reconcile already published the immutable artifact. Keep
+        // its registry entry for diff/reconcile, without opening a watcher.
+        if (immutable) return;
         // One watcher-driven reconcile, UNLOCKED: callers take the per-id lock.
         const rerun = Effect.gen(function* () {
           const previous = entry.attrs as Attrs | undefined;
@@ -522,9 +527,10 @@ export const makeDevWatchProvider = <
           const entry = watches.get(id);
           if (!isWatching(entry)) {
             // A noop skips reconcile, so the plan shows `update (local)`
-            // even when all we do is restart the watcher. With --force,
-            // leave the hint cleared so reconcile always redeploys.
-            if (artifacts && !force) yield* artifacts.set(priorBindingsKey, oldBindings);
+            // even when all we do is restart the watcher. Immutable runs
+            // have no watcher to pick up offline edits, so rebuild them.
+            if (artifacts && !immutable && !force)
+              yield* artifacts.set(priorBindingsKey, oldBindings);
             return { action: "update" as const };
           }
           // The watcher may have swapped content SINCE state was last

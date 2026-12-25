@@ -54,6 +54,7 @@
     "@alchemy.run/turso": "workspace:*",
     "@alchemy.run/workerd": "workspace:*",
     "@aws-sdk/client-sqs": "3.984.0",
+    "@aws/durable-execution-sdk-js": "2.6.0",
     "@cloudflare/containers": "catalog:",
     "@cloudflare/puppeteer": "catalog:",
     "@cloudflare/vite-plugin": "catalog:cloudflare-vite-plugin-v1",

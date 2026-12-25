@@ -80,9 +80,10 @@ describe("Local.RpcServerEnvironment", { tags: ["unit", "local"] }, () => {
   it.effect("preserves provider endpoint and profile options across the session boundary", () =>
     Effect.gen(function* () {
       const aws = {
-        profile: "local",
-        endpoint: "http://127.0.0.1:4566",
-        serviceEndpoints: { SESv2: "http://127.0.0.1:8800/ses" },
+        local: {
+          endpoint: "http://127.0.0.1:4566",
+          sesEndpoint: "http://127.0.0.1:8800/ses",
+        },
       };
       const encoded = encodeSessionEnvironment({ ...sessionEnv, providers: { AWS: aws } });
       const configured = layer({
