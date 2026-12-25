@@ -38,11 +38,13 @@ const program = Effect.gen(function* () {
     config.env,
     {
       main: config.main,
+      prerenderWorker: config.prerenderWorker,
       compatibilityDate: config.compatibilityDate,
       compatibilityFlags: config.compatibilityFlags,
       viteEnvironments: config.viteEnvironments,
     },
     config.mode,
+    config.effectEntry,
   );
   const [bundle, workspaces] = yield* Effect.all([serverBundle, externalWorkspaces]);
   const result: ViteBuildChildResult = {

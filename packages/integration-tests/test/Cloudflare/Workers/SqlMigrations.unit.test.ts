@@ -1,5 +1,8 @@
 import type { DurableObjectState } from "@alchemy.run/cloudflare/Workers/DurableObjectState";
-import { makeEffectVirtualEntry } from "@alchemy.run/cloudflare/Workers/Sources/Rolldown";
+import {
+  describeEffectExports,
+  makeEffectVirtualEntry,
+} from "@alchemy.run/cloudflare/Workers/Sources/Rolldown";
 import {
   SqlMigrations,
   type SqlMigrationsInput,
@@ -88,7 +91,10 @@ const capture = Effect.fn(function* (input: SqlMigrationsInput) {
 });
 
 const generatedEntry = (exports: Record<string, WorkerExport>) =>
-  makeEffectVirtualEntry(exports, { name: "sql-migrations-unit", stage: "test" })("./worker.ts");
+  makeEffectVirtualEntry(describeEffectExports(exports), {
+    name: "sql-migrations-unit",
+    stage: "test",
+  })("./worker.ts");
 
 layer(NodeServices.layer)("Cloudflare.SqlMigrations construction", (it) => {
   it.effect(

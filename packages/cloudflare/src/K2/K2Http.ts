@@ -8,6 +8,7 @@ import { CloudflareEnvironment } from "../CloudflareEnvironment.ts";
 import type { Credentials } from "../Credentials.ts";
 import { requireLiveResource } from "../HttpBindingDev.ts";
 import { authorizeWith } from "../HttpClientUtils.ts";
+import { bindLambdaRuntimeAccount } from "../LambdaRuntimeAccount.ts";
 
 /**
  * Shared scaffolding for the HTTP-backed K2 services. Internal — not
@@ -45,6 +46,7 @@ export const makeK2HttpAuth = Effect.gen(function* () {
     if (!globalThis.__ALCHEMY_RUNTIME__) yield* requireLiveResource(resource);
     const token = yield* Token(`${self.LogicalId}Token`);
     if (!globalThis.__ALCHEMY_RUNTIME__) {
+      yield* bindLambdaRuntimeAccount(token.accountId);
       const { accountId } = yield* CloudflareEnvironment.current;
       yield* token.bind`${resource.LogicalId}`({
         policies: [

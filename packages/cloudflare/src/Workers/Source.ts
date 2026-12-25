@@ -93,6 +93,7 @@ export interface SourceContext {
         readonly kind: "effect";
         readonly exports: Record<string, WorkerExport>;
         readonly prewarm?: boolean | undefined;
+        readonly entryWrapper?: string;
       };
   readonly stack: { readonly name: string; readonly stage: string };
   /**
@@ -432,13 +433,19 @@ export const resolveSource = (
     return Effect.succeed(makeInlineScriptSource(props.script));
   }
   if (props.vite) {
-    // Loaded lazily: `./Sources/Vite.ts` pulls in
-    // `@alchemy.run/cloudflare-runtime/vite` (~0.5s), which is only
-    // needed for vite-based workers — not for every Worker resolution.
+    // Resolve the Vite source at runtime. Its toolchain is an optional
+    // host dependency and must stay out of bundles that only use Workers.
+    const specifier = "@alchemy.run/cloudflare/Workers/Sources/Vite";
     const vite = props.vite;
-    return Effect.promise(() => import("./Sources/Vite.ts")).pipe(
-      Effect.map((Vite) => Vite.makeViteSource(vite)),
-    );
+    return Effect.tryPromise({
+      try: () => import(specifier) as Promise<typeof import("./Sources/Vite.ts")>,
+      catch: (cause) =>
+        new SourceProviderError({
+          provider: specifier,
+          message: "Failed to load the Vite Worker source. Install vite in your project to use it.",
+          cause,
+        }),
+    }).pipe(Effect.map((module) => module.makeViteSource(vite, props.main)));
   }
   if (isPythonMain(props.main)) {
     return Effect.succeed(makePythonSource(props.main));
@@ -475,6 +482,7 @@ export const makeSourceContext = (params: {
         kind: "effect",
         exports: params.props.exports ?? {},
         prewarm: params.props.prewarm,
+        entryWrapper: params.props.entryWrapper,
       },
   stack: { name: params.stack.name, stage: params.stack.stage },
   env: params.props.env,

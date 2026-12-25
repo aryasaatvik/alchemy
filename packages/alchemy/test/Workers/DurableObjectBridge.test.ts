@@ -82,6 +82,51 @@ describe("shared Durable Object instance bridge", { tags: ["unit", "local"] }, (
     }),
   );
 
+  it.effect("runs each RPC method with the instance's runtime context, unprovided", () =>
+    Effect.gen(function* () {
+      const pending: Promise<unknown>[] = [];
+      const runtime: RuntimeContext["Service"] = {
+        Type: "test",
+        id: "worker",
+        env: {},
+        get: () => Effect.succeed(undefined),
+        set: (key) => Effect.succeed(key),
+      };
+      let constructed: RuntimeContext["Service"] | undefined;
+      const built = {
+        ...makeBuild(
+          Effect.succeed(
+            Effect.gen(function* () {
+              constructed = yield* RuntimeContext;
+              return {
+                // Requires the runtime context and provides none: the host gives it.
+                whoami: () => Effect.map(RuntimeContext, (context) => context),
+              };
+            }),
+          ),
+        ),
+        runtimeContext: runtime,
+      };
+      const core = yield* Effect.sync(() =>
+        makeDurableObjectInstance({
+          build: () => Promise.resolve(built),
+          services: Context.empty(),
+          runtimeContext: (context) => ({ ...context, id: `${context.id}:instance` }),
+          waitUntil: (promise) => {
+            pending.push(promise);
+          },
+          dispatch: "proxy",
+        }),
+      );
+      const first = yield* Effect.promise(() => core.dispatch("whoami")());
+      const second = yield* Effect.promise(() => core.dispatch("whoami")());
+      yield* drain(pending);
+      expect(constructed?.id).toBe("worker:instance");
+      expect(first).toBe(constructed);
+      expect(second).toBe(constructed);
+    }),
+  );
+
   it.effect("closes the request scope after a failed handler", () =>
     Effect.gen(function* () {
       const pending: Promise<unknown>[] = [];

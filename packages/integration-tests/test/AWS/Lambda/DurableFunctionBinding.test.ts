@@ -3,7 +3,7 @@ import * as AWS from "@alchemy.run/aws";
 import type { FunctionProps, FunctionZipProps } from "@alchemy.run/aws/Lambda/Function";
 import { makeFunctionBundler } from "@alchemy.run/aws/Lambda/FunctionBundle";
 import { CloudflareEnvironment } from "@alchemy.run/cloudflare/CloudflareEnvironment";
-import { bindLambdaRuntimeAccount } from "@alchemy.run/cloudflare/CloudflareEnvironmentService";
+import { bindLambdaRuntimeAccount } from "@alchemy.run/cloudflare/LambdaRuntimeAccount";
 import { expect } from "@alchemy.run/test";
 import * as Test from "@alchemy.run/test/Alchemy";
 import { Credentials } from "@distilled.cloud/aws";

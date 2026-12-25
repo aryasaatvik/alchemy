@@ -1,6 +1,6 @@
 import * as AWS from "@alchemy.run/aws";
 import { CloudflareEnvironment } from "@alchemy.run/cloudflare/CloudflareEnvironment";
-import { bindLambdaRuntimeAccount } from "@alchemy.run/cloudflare/CloudflareEnvironmentService";
+import { bindLambdaRuntimeAccount } from "@alchemy.run/cloudflare/LambdaRuntimeAccount";
 import * as Output from "alchemy/Output";
 import { RuntimeContext } from "alchemy/RuntimeContext";
 import { Stage } from "alchemy/Stage";

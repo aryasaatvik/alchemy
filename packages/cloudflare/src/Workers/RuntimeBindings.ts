@@ -34,6 +34,7 @@ import {
   WorkerLoader,
   Workflows,
 } from "@alchemy.run/cloudflare-runtime/core/bindings";
+import { optionalEnv } from "alchemy/Util/Env";
 import { reveal } from "alchemy/Util/Redaction";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -57,7 +58,7 @@ export const toRuntimeBinding = Effect.fn(function* (
    * Dev-only channel from the Worker's binding data (see the `devRemote`
    * member of the Worker binding contract): binding name → opt-out of local
    * emulation for the capabilities that support it (browser / images /
-   * stream / send_email).
+   * stream / send_email / artifacts).
    */
   devRemote?: Record<string, boolean>,
 ) {
@@ -75,8 +76,11 @@ export const toRuntimeBinding = Effect.fn(function* (
       return AiSearch.remoteNamespace(b.name, b.namespace);
     case "analytics_engine":
       return AnalyticsEngine.local(b.name, b.dataset);
-    case "artifacts":
-      return Artifacts.remote(b.name, b.namespace);
+    case "artifacts": {
+      if (devRemote?.[b.name]) return Artifacts.remote(b.name, b.namespace);
+      const port = yield* optionalEnv("ALCHEMY_ARTIFACTS_GIT_PORT");
+      return Artifacts.local(b.name, b.namespace, port === undefined ? undefined : Number(port));
+    }
     case "assets":
       return Assets.local(b.name);
     case "browser":

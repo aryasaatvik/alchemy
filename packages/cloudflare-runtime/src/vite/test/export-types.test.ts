@@ -50,9 +50,9 @@ describe("renderExportWrappers", () => {
         ExampleWorkflow: "WorkflowEntrypoint",
       }),
     ).toEqual([
-      'export const Api = createWorkerEntrypointWrapper("Api");',
-      'export const Counter = createDurableObjectWrapper("Counter");',
-      'export const ExampleWorkflow = createWorkflowEntrypointWrapper("ExampleWorkflow");',
+      'const Wrapped0 = createWorkerEntrypointWrapper("Api");\nexport { Wrapped0 as "Api" };',
+      'const Wrapped1 = createDurableObjectWrapper("Counter");\nexport { Wrapped1 as "Counter" };',
+      'const Wrapped2 = createWorkflowEntrypointWrapper("ExampleWorkflow");\nexport { Wrapped2 as "ExampleWorkflow" };',
     ]);
   });
 
@@ -65,7 +65,7 @@ describe("renderExportWrappers", () => {
     ).toEqual([]);
   });
 
-  test("skips export names that are not valid identifiers", () => {
+  test("aliases export names that are not valid identifiers", () => {
     expect(
       renderExportWrappers({
         "not-an-identifier": "WorkerEntrypoint",
@@ -73,6 +73,11 @@ describe("renderExportWrappers", () => {
         "1leading": "WorkerEntrypoint",
         $valid_name0: "WorkerEntrypoint",
       }),
-    ).toEqual(['export const $valid_name0 = createWorkerEntrypointWrapper("$valid_name0");']);
+    ).toEqual([
+      'const Wrapped0 = createWorkerEntrypointWrapper("not-an-identifier");\nexport { Wrapped0 as "not-an-identifier" };',
+      'const Wrapped1 = createDurableObjectWrapper("with space");\nexport { Wrapped1 as "with space" };',
+      'const Wrapped2 = createWorkerEntrypointWrapper("1leading");\nexport { Wrapped2 as "1leading" };',
+      'const Wrapped3 = createWorkerEntrypointWrapper("$valid_name0");\nexport { Wrapped3 as "$valid_name0" };',
+    ]);
   });
 });

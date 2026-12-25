@@ -70,6 +70,7 @@ import { routePatternHost } from "./RoutePattern.ts";
 import { materializeRuntimeBindings, WorkerValidationError } from "./RuntimeBindings.ts";
 import { resolveSource, SourceProviderError, type DevContext } from "./Source.ts";
 import { workerBundleOptions } from "./Sources/Rolldown.ts";
+import { describeViteEffectEntry } from "./Sources/ViteEffectEntry.ts";
 import { DEFAULT_DEV_PORT, type ViteChildConfig } from "./ViteChild.shared.ts";
 import { startViteChild } from "./ViteChild.ts";
 import { resolveViteMain } from "./ViteMain.ts";
@@ -502,6 +503,21 @@ export const LocalWorkerProvider = () =>
                 // if unavailable, unless `strictPort` is true.
                 port: props.dev?.port ?? DEFAULT_DEV_PORT,
               };
+        const bundleOptions = workerBundleOptions({
+          id,
+          props,
+          compatibility,
+          stack: { name: stack.name, stage: stack.stage },
+        });
+        const viteEffectEntry =
+          props.vite &&
+          describeViteEffectEntry(
+            props.main,
+            bundleOptions.entry,
+            bundleOptions.stack,
+            props.vite.serverEntry,
+            props.vite.entryWrapper,
+          );
         return {
           id,
           /** Namespace-qualified id — the display prefix for every log line. */
@@ -555,6 +571,7 @@ export const LocalWorkerProvider = () =>
           rules: props.rules,
           devRemote,
           vite: !!props.vite,
+          ...(viteEffectEntry && { viteEffectEntry }),
           // Relative `vite.main` resolves from the Vite root (see the
           // matching normalization in WorkerProvider's `viteBuild`).
           viteMain: props.vite?.main
@@ -566,12 +583,11 @@ export const LocalWorkerProvider = () =>
           viteEnvironments: props.vite?.viteEnvironments,
           viteMode: props.vite?.mode,
           viteRootDir: props.vite?.rootDir,
-          bundleOptions: workerBundleOptions({
-            id,
-            props,
-            compatibility,
-            stack: { name: stack.name, stage: stack.stage },
-          }),
+          // Vite hashes its own plain entry description above. Its runtime
+          // does not consume the Rolldown entry's constructors and services.
+          bundleOptions: viteEffectEntry
+            ? { ...bundleOptions, entry: { kind: "effect" as const, exports: {} } }
+            : bundleOptions,
           assets: props.assets,
           dev,
           crons: Array.from(new Set([...getCronBindings(bindings), ...(props.crons ?? [])])),
@@ -1339,6 +1355,7 @@ export const LocalWorkerProvider = () =>
                       // `startViteChild`.
                       env: worker.env ?? {},
                       source,
+                      ...(worker.viteEffectEntry && { effectEntry: worker.viteEffectEntry }),
                       worker: {
                         name: worker.name,
                         compatibility: worker.compatibility,

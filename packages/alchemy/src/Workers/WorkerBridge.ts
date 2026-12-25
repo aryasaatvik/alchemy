@@ -40,6 +40,8 @@ export interface ProcessEventOptions<T, Build extends WorkerBuild<any, any>> {
    * response has been returned.
    */
   readonly waitUntil: Pin;
+  /** Cancel the event fiber without cancelling the shared isolate build. */
+  readonly signal?: AbortSignal | undefined;
   /** Turn the handler's exit into the value returned to the engine. */
   readonly onExit: (
     exit: Exit.Exit<any, any>,
@@ -58,7 +60,7 @@ export interface ProcessEventOptions<T, Build extends WorkerBuild<any, any>> {
  */
 export const processEvent = <T, Build extends WorkerBuild<any, any>>(
   build: (pin: Pin) => Promise<Build>,
-  { makeEffect, services, waitUntil, onExit }: ProcessEventOptions<T, Build>,
+  { makeEffect, services, waitUntil, signal, onExit }: ProcessEventOptions<T, Build>,
 ): Promise<T> => {
   const scope = Scope.makeUnsafe();
   // Work the event hands to `waitUntil` runs after it returns, in its
@@ -93,7 +95,7 @@ export const processEvent = <T, Build extends WorkerBuild<any, any>>(
               Layer.provideMerge(Layer.succeedContext(built.context)),
             ),
           ),
-          Effect.runPromiseExit,
+          (effect) => Effect.runPromiseExit(effect, { signal }),
         );
       },
       // A failed instance build reaches callers as a defect exit so the RPC

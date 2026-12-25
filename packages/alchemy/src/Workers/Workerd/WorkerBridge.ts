@@ -25,6 +25,7 @@ import {
   prewarmExport,
   getWorkerExport,
   handleRpcExit,
+  type Pin,
   type SharedBuildOptions,
   type WorkerBuild,
   type WorkerRuntimeContextLike,
@@ -33,6 +34,7 @@ import { dispatchRpcMethod, processEvent } from "../WorkerBridge.ts";
 import { makeRequestEffect } from "./HttpServer.ts";
 import workerdModule from "./Module.ts";
 import { fromInboundSocket, type InboundSocket } from "./Socket.ts";
+import type { WorkerRuntimeContext } from "./WorkerRuntimeContext.ts";
 
 /** workerd's `WorkerEntrypoint` (or `DurableObject`) base class. */
 export type WorkerdEntrypointClass = abstract new (ctx: any, env: any) => object;
@@ -74,6 +76,14 @@ export interface WorkerdWorkerBridgeOptions<Runtime extends WorkerRuntimeContext
   readonly prewarm?: boolean | undefined;
   /** The workerd handler methods the bridge installs (`fetch`, `queue`, …). */
   readonly handlers: readonly string[];
+  /** Share this lazy export build with a native invocation bridge. */
+  readonly onBuild?: (build: (pin: Pin) => Promise<WorkerBuild<any, Runtime>>) => void;
+  /** Optional fetch handler for entrypoints whose Effect shape omits fetch. */
+  readonly fetchFallback?: (
+    request: Request,
+    env: Record<string, unknown>,
+    context: cf.ExecutionContext,
+  ) => Effect.Effect<Response>;
   /** Per-event services built from workerd's execution context and env. */
   readonly services: (
     context: cf.ExecutionContext,
@@ -86,7 +96,7 @@ export interface WorkerdWorkerBridgeOptions<Runtime extends WorkerRuntimeContext
  * Makes the WorkerEntrypoint class and bridges to Effect handler and RPC
  * calls.
  */
-export const makeWorkerBridge = <Runtime extends WorkerRuntimeContextLike>(
+export const makeWorkerBridge = <Runtime extends WorkerRuntimeContext>(
   Base: WorkerdEntrypointClass,
   options: WorkerdWorkerBridgeOptions<Runtime>,
 ) => {
@@ -98,6 +108,7 @@ export const makeWorkerBridge = <Runtime extends WorkerRuntimeContextLike>(
     },
     options.buildOptions,
   );
+  options.onBuild?.(build);
   if (options.prewarm) prewarmExport("default", build);
 
   class WorkerBridge extends Base {
@@ -143,7 +154,12 @@ export const makeWorkerBridge = <Runtime extends WorkerRuntimeContextLike>(
     Object.defineProperty(WorkerBridge.prototype, method, {
       value: function (this: WorkerBridge, input: any) {
         return this.event(
-          (built) => built.export[method](input, this.env, this.ctx),
+          (built) =>
+            method === "fetch" &&
+            options.fetchFallback !== undefined &&
+            !built.runtimeContext.hasFetchHandler()
+              ? [options.fetchFallback(input, this.env, this.ctx), Context.empty()]
+              : built.export[method](input, this.env, this.ctx),
           settleHandlerExit,
         );
       },

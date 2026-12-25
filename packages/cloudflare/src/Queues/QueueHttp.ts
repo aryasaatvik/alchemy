@@ -8,6 +8,7 @@ import type { PermissionGroupRef } from "../ApiToken/Common.ts";
 import { CloudflareEnvironment } from "../CloudflareEnvironment.ts";
 import type { Credentials } from "../Credentials.ts";
 import { requireLiveResource } from "../HttpBindingDev.ts";
+import { bindLambdaRuntimeAccount } from "../LambdaRuntimeAccount.ts";
 import type { Queue } from "./Queue.ts";
 import { SendError } from "./QueueTypes.ts";
 
@@ -49,6 +50,7 @@ export const makeHttpQueueBinding = <Client>(options: {
       if (!globalThis.__ALCHEMY_RUNTIME__) yield* requireLiveResource(queue);
       const token = yield* Token(`${self.LogicalId}Token`);
       if (!globalThis.__ALCHEMY_RUNTIME__) {
+        yield* bindLambdaRuntimeAccount(token.accountId);
         const { accountId } = yield* CloudflareEnvironment.current;
         yield* token.bind`${queue.LogicalId}`({
           policies: [

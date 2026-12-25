@@ -92,7 +92,10 @@ export const makeDurableObjectClass = <
     // The inline Effect form takes its props before the implementation:
     // `DurableObject(name, props, impl)`.
     const inlineWithProps = Effect.isEffect(args[2]);
-    const propsOrImpl = inlineWithProps ? args[2] : args[1];
+    const propsOrImpl:
+      | ClassProps
+      | Effect.Effect<Effect.Effect<any> | Record<string, unknown>, never, any>
+      | undefined = inlineWithProps ? args[2] : args[1];
     const hosting = ((inlineWithProps ? args[3] : undefined) ?? {}) as Hosting;
     const tag = Context.Service(namespace);
 
@@ -204,19 +207,14 @@ export const makeDurableObjectClass = <
       // this is an in-line, async only class (no implementation, props only)
       return engine.external(namespace, args[1] as ClassProps | undefined);
     } else if (Effect.isEffect(propsOrImpl)) {
-      // inline Effect class
+      // inline Effect class. `make` registers the binding; the untagged
+      // inline form can return the shape directly from its init.
       return class extends effectClass(
-        Effect.tap(
-          binding(
-            undefined,
-            (classProps as { transferredFrom?: unknown } | undefined)?.transferredFrom,
-            classProps?.errors,
-          ),
-          () =>
-            make(propsOrImpl as any).pipe(
-              // everything is lazy, so this should build a proper mock
-              Effect.provideService(engine.state, engine.planState()),
-            ),
+        propsOrImpl.pipe(
+          Effect.map((shape) => (Effect.isEffect(shape) ? shape : Effect.succeed(shape))),
+          make,
+          // everything is lazy, so this should build a proper mock
+          Effect.provideService(engine.state, engine.planState()),
         ),
       ) {
         static readonly [HostedExport] = className;

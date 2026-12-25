@@ -14,6 +14,7 @@ import * as Stream from "effect/Stream";
 import { AccountApiToken } from "../../ApiToken/AccountApiToken.ts";
 import { CloudflareEnvironment } from "../../CloudflareEnvironment.ts";
 import { requireLiveResource } from "../../HttpBindingDev.ts";
+import { bindLambdaRuntimeAccount } from "../../LambdaRuntimeAccount.ts";
 import type { Bucket } from "../Bucket.ts";
 import {
   baseObject,
@@ -337,6 +338,7 @@ export const makeS3BucketBinding = <Client>(
       if (!globalThis.__ALCHEMY_RUNTIME__) yield* requireLiveResource(bucket);
       const token = yield* Token(`${self.LogicalId}Token`);
       if (!globalThis.__ALCHEMY_RUNTIME__) {
+        yield* bindLambdaRuntimeAccount(token.accountId);
         const { accountId } = yield* CloudflareEnvironment.current;
         // The same binding id as `S3Credentials`, so both grants on one
         // bucket and access level collapse to one policy.

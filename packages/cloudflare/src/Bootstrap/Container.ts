@@ -19,7 +19,7 @@ import * as Effect from "effect/Effect";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
-import { CloudflareEnvironment } from "../CloudflareEnvironment.ts";
+import { runtimeIdentityLayer } from "../CloudflareEnvironmentService.ts";
 
 export interface ContainerBootstrapOptions {
   /** Stack identity baked in at deploy time. */
@@ -52,19 +52,10 @@ export const bootstrapContainer = (
       entrypointLayer(entrypoint).pipe(
         Layer.provideMerge(stackConstant(options.stack.name, options.stack.stage)),
         Layer.provideMerge(runtime.httpServer),
-        // Capability bindings that talk to Cloudflare's HTTP API from inside
-        // the container (e.g. R2/KV/Queue `*Http` bindings) resolve their
-        // account via `CloudflareEnvironment` at runtime, exactly like the
-        // Worker bridge does (the service value is an `Effect` of the
-        // resolved credentials). The per-operation account/token are read
-        // from the container's env (the bound token outputs), so an absent
-        // account id here is harmless.
         Layer.provideMerge(
-          Layer.succeed(
-            CloudflareEnvironment,
-            Effect.map(optionalEnv("ALCHEMY_CLOUDFLARE_ACCOUNT_ID"), (account) => ({
-              account,
-            })) as any,
+          optionalEnv("ALCHEMY_CLOUDFLARE_ACCOUNT_ID").pipe(
+            Effect.map(runtimeIdentityLayer),
+            Layer.unwrap,
           ),
         ),
         Layer.provideMerge(platform),

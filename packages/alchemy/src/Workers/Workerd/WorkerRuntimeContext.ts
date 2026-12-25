@@ -42,7 +42,9 @@ export interface WorkerRuntimeContextOptions {
 }
 
 const makeRequestHandler =
-  <Req = never>(handler: HttpEffect<Req> | Effect.Effect<HttpEffect<Req>>) =>
+  <Req = never>(
+    handler: HttpEffect<Req> | Effect.Effect<HttpEffect<Req>>,
+  ): FunctionListener<Response, Req> =>
   (event: any) =>
     isWorkerEvent(event) && event.type === "fetch"
       ? makeRequestEffect(event.input, handler, event.context)
@@ -80,6 +82,8 @@ export interface WorkerRuntimeContext extends FunctionContext {
   export(name: string, value: any): Effect.Effect<void>;
   /** Whether Construction has exported `name` so far. */
   exported(name: string): boolean;
+  /** The RPC shape excludes fetch, even when the Worker declares its own handler. */
+  readonly hasFetchHandler: () => boolean;
   shape: () => Record<string, any>;
 }
 
@@ -88,14 +92,16 @@ export const makeWorkerRuntimeContext = (
   options: WorkerRuntimeContextOptions,
 ): WorkerRuntimeContext => {
   const listeners: Effect.Effect<FunctionListener>[] = [];
-  const exports: Record<string, WorkerExportLike> = {};
+  const exports: Record<string, WorkerExportLike> = Object.create(null);
   const env: Record<string, any> = {};
+  let hasFetchHandler = false;
   let userShape: Record<string, unknown> | undefined;
 
   const ctx = {
     Type: options.type,
     id,
     env,
+    hasFetchHandler: () => hasFetchHandler,
     shape: () => userShape!,
     get: (key: string) =>
       Effect.serviceOption(WorkerEnvironment).pipe(
@@ -125,6 +131,7 @@ export const makeWorkerRuntimeContext = (
       // subclass — see `__rpc__` below. Handler methods (`fetch`,
       // `scheduled`, `email`, …) are events, not RPC methods.
       if (shape) {
+        hasFetchHandler = shape.fetch != null;
         userShape = Object.fromEntries(
           Object.entries(shape).filter(([key]) => !isExportedHandlerMethod(key)),
         );
@@ -142,7 +149,7 @@ export const makeWorkerRuntimeContext = (
           ),
         ],
         { discard: true },
-      ) as Effect.Effect<void, never, Req>;
+      );
     },
     listen: ((handler: FunctionListener | Effect.Effect<FunctionListener>) =>
       Effect.gen(function* () {
