@@ -103,7 +103,7 @@ const symbolicLinkMode = fsConstants.S_IFLNK | 0o777;
 
 const incompatibleVersionPrefixes = ["workspace:", "file:", "link:", "portal:", "patch:"] as const;
 
-const lockfileNames = [
+export const lockfileNames = [
   "bun.lock",
   "bun.lockb",
   "package-lock.json",

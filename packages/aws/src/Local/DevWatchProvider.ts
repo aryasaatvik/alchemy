@@ -112,6 +112,17 @@ export interface DevWatchContext<Props, Attrs> {
    */
   readonly currentBindings: Effect.Effect<ReadonlyArray<ResourceBinding>>;
   /**
+   * Digest of the props and bindings the resource runs with, `undefined` while
+   * a reconcile that would change them has not finished or has failed.
+   */
+  readonly applied: Effect.Effect<string | undefined>;
+  /**
+   * Registers what this watcher does after a reconcile that kept it running.
+   * Runs inside the per-id lock, once {@link currentAttrs} and
+   * {@link applied} are those of that reconcile.
+   */
+  readonly afterReconcile: (effect: Effect.Effect<void>) => Effect.Effect<void>;
+  /**
    * Re-runs the wrapped LIVE reconcile with the latest engine input
    * (props/bindings) and the current attributes as `output`, records and
    * returns the fresh attributes. Serialized with engine reconciles/deletes
@@ -227,8 +238,29 @@ export interface DevWatchSpec<Props, Attrs> {
    * @default identity
    */
   readonly normalizeProps?: (props: Props) => unknown;
-  /** Read-only check for resuming a missing watcher on unchanged inputs. */
-  readonly canResume?: (news: Props, output: Attrs) => Effect.Effect<boolean, unknown, any>;
+  /**
+   * Take up a resource that an earlier session left running. Returns the
+   * attributes it runs with now, which differ from `output` when that session
+   * swapped its code, or `undefined` to reconcile it instead. Only return
+   * attributes when it was last left with {@link DevWatchContext.applied}
+   * equal to `applied` and its content is current: the resource counts as
+   * ready as soon as this returns. May finish a change that session was in the
+   * middle of, and must change nothing else.
+   */
+  readonly resume?: (input: {
+    news: Props;
+    output: Attrs;
+    applied: string;
+  }) => Effect.Effect<Attrs | undefined, unknown, any>;
+  /**
+   * Drop what {@link resume} relies on. Runs inside the per-id lock before
+   * every full reconcile and delete, so that neither an interrupted reconcile
+   * nor a resource recreated under the same name is resumed as if finished.
+   */
+  readonly forget?: (
+    props: Props,
+    previous: Attrs | undefined,
+  ) => Effect.Effect<void, unknown, any>;
   /**
    * Pin `precreate`'s news to a stub-compatible shape (Lambda pins the
    * handler-affecting props to the 503 stub's own single-module shape).
@@ -253,6 +285,10 @@ interface WatchEntry {
   lastInput: any;
   /** The freshest attributes. */
   attrs: any;
+  /** See {@link DevWatchContext.applied}. */
+  applied: string | undefined;
+  /** See {@link DevWatchContext.afterReconcile}. */
+  afterReconcile: Effect.Effect<void>;
 }
 
 /**
@@ -364,7 +400,23 @@ export const makeDevWatchProvider = <
         entry !== undefined &&
         (entry.fiber === undefined || entry.fiber.pollUnsafe() === undefined);
 
+      const normalize = (props: Props | undefined): object | undefined => {
+        if (props === undefined) return undefined;
+        const plain = withoutImportNamespace(props);
+        return (spec.normalizeProps?.(plain) ?? plain) as object;
+      };
+
+      const digestOf = (input: any) =>
+        canonicalHash({
+          news: normalize(stripEffects(input.news)),
+          bindings: (input.bindings ?? []).map(({ sid, data }: ResourceBinding) => ({
+            sid,
+            data: stripEffects(data),
+          })),
+        });
+
       const ensureWatch = Effect.fn(function* (input: any, attrs: any, resumed = false) {
+        const applied = yield* digestOf(input);
         const strippedNews = withoutImportNamespace(stripEffects(input.news));
         const configHash = yield* canonicalHash(
           spec.watchConfigOf(strippedNews as Props, attrs as Attrs),
@@ -378,6 +430,8 @@ export const makeDevWatchProvider = <
           // Same watcher keeps running — just refresh the re-run input.
           existing.lastInput = input;
           existing.attrs = attrs;
+          existing.applied = applied;
+          yield* existing.afterReconcile;
           return;
         }
         if (existing?.fiber !== undefined) {
@@ -389,6 +443,8 @@ export const makeDevWatchProvider = <
           fiber: undefined,
           lastInput: input,
           attrs,
+          applied,
+          afterReconcile: Effect.void,
         };
         watches.set(input.id, entry);
         // The live reconcile already published the immutable artifact. Keep
@@ -406,6 +462,12 @@ export const makeDevWatchProvider = <
                   })
                   .pipe(Effect.provide(services))
               : entry.lastInput.news;
+          entry.applied = undefined;
+          if (spec.forget !== undefined) {
+            yield* spec
+              .forget(stripEffects(entry.lastInput.news) as Props, previous)
+              .pipe(Effect.provide(services));
+          }
           const fresh = yield* alongsideReconcile(
             {
               id: input.id,
@@ -422,6 +484,8 @@ export const makeDevWatchProvider = <
             ),
           );
           entry.attrs = fresh;
+          entry.applied = yield* digestOf(entry.lastInput);
+          yield* entry.afterReconcile;
           if (spec.onReconciled !== undefined) {
             yield* spec
               .onReconciled({
@@ -444,6 +508,11 @@ export const makeDevWatchProvider = <
           currentBindings: Effect.sync(
             () => (entry.lastInput.bindings ?? []) as ReadonlyArray<ResourceBinding>,
           ),
+          applied: Effect.sync(() => entry.applied),
+          afterReconcile: (effect) =>
+            Effect.sync(() => {
+              entry.afterReconcile = effect;
+            }),
           rerunReconcile: withLock(input.id)(rerun) as Effect.Effect<Attrs, unknown>,
           rerunReconcileIfStale: (isStale) =>
             withLock(input.id)(
@@ -474,16 +543,9 @@ export const makeDevWatchProvider = <
         }
       });
 
-      const normalize = (props: Props | undefined): object | undefined => {
-        if (props === undefined) return undefined;
-        const plain = withoutImportNamespace(props);
-        return (spec.normalizeProps?.(plain) ?? plain) as object;
-      };
-
-      // Only diff receives the previous bindings. Keep them in the RPC
-      // provider's per-instance bag until reconcile can compare the actual
-      // resolved bindings. Without a matching diff, always reconcile.
-      const priorBindingsKey = "floci:prior-bindings";
+      // Only diff learns that a plan was forced. The RPC provider's
+      // per-instance bag carries it to the reconcile of that plan.
+      const forcedKey = "floci:forced";
 
       const provider: any = {
         // read / precreate / list / tail / logs / stables delegate to the
@@ -507,8 +569,11 @@ export const makeDevWatchProvider = <
           oldBindings?: ResourceBinding[];
           newBindings?: ResourceBinding[];
         }) {
-          const artifacts = spec.canResume ? yield* Artifacts : undefined;
-          if (artifacts) yield* artifacts.delete(priorBindingsKey);
+          const artifacts = spec.resume ? yield* Artifacts : undefined;
+          if (artifacts) {
+            yield* artifacts.delete(forcedKey);
+            if (force) yield* artifacts.set(forcedKey, true);
+          }
           // Runtime props (an Effect-native Function's handler, a Layer)
           // arrive as Effects, which `isResolved` classifies as unresolved.
           // They are irrelevant to the dev diff, so strip them BEFORE the
@@ -527,12 +592,11 @@ export const makeDevWatchProvider = <
           const entry = watches.get(id);
           if (!isWatching(entry)) {
             // A noop skips reconcile, so the plan shows `update (local)`
-            // even when all we do is restart the watcher. Immutable runs
-            // have no watcher to pick up offline edits, so rebuild them.
-            if (artifacts && !immutable && !force)
-              yield* artifacts.set(priorBindingsKey, oldBindings);
+            // even when all we do is restart the watcher.
             return { action: "update" as const };
           }
+          // The last reconcile failed, so what runs may be neither `olds` nor `news`.
+          if (entry.applied === undefined) return { action: "update" as const };
           // The watcher may have swapped content SINCE state was last
           // persisted (its rerunReconcile updates the emulator and the
           // sidecar's in-memory attrs, not the state store). If the
@@ -563,24 +627,37 @@ export const makeDevWatchProvider = <
         reconcile: Effect.fn(function* (input: any) {
           return yield* withLock(input.id)(
             Effect.gen(function* () {
-              if (spec.canResume) {
+              const entry = watches.get(input.id);
+              if (spec.resume) {
                 const artifacts = yield* Artifacts;
-                const priorBindings = yield* artifacts.get<ResourceBinding[]>(priorBindingsKey);
-                yield* artifacts.delete(priorBindingsKey);
-                if (
-                  priorBindings !== undefined &&
-                  input.olds !== undefined &&
-                  input.output !== undefined &&
-                  !havePropsChanged(normalize(input.olds), normalize(stripEffects(input.news))!) &&
-                  !isWatching(watches.get(input.id)) &&
-                  diffBindings(priorBindings, input.bindings).every((b) => b.action === "noop") &&
-                  (yield* spec.canResume(input.news, input.output).pipe(Effect.provide(services)))
-                ) {
-                  yield* ensureWatch(input, input.output, true);
-                  return input.output;
+                const forced = yield* artifacts.get<boolean>(forcedKey);
+                yield* artifacts.delete(forcedKey);
+                // Compared here rather than in `diff`, where props that wait on
+                // another resource are not known yet. Not compared with `olds`,
+                // which a failed reconcile may have left behind. Immutable runs
+                // have no watcher to pick up offline edits, so they rebuild.
+                if (!forced && !immutable && input.output !== undefined) {
+                  const applied = yield* digestOf(input);
+                  if (!isWatching(entry)) {
+                    const attrs = yield* spec
+                      .resume({ news: input.news, output: input.output, applied })
+                      .pipe(Effect.provide(services));
+                    if (attrs !== undefined) {
+                      yield* ensureWatch(input, attrs, true);
+                      return attrs;
+                    }
+                  } else if (
+                    entry.applied === applied &&
+                    entry.instanceId === input.instanceId &&
+                    (yield* canonicalHash(input.output)) === (yield* canonicalHash(entry.attrs))
+                  ) {
+                    entry.lastInput = input;
+                    return entry.attrs;
+                  }
                 }
               }
-              const previous = (input.output ?? watches.get(input.id)?.attrs) as Attrs | undefined;
+              if (entry !== undefined) entry.applied = undefined;
+              const previous = (input.output ?? entry?.attrs) as Attrs | undefined;
               const reconcileNews =
                 spec.transformReconcileNews !== undefined
                   ? yield* spec
@@ -590,6 +667,9 @@ export const makeDevWatchProvider = <
                       })
                       .pipe(Effect.provide(services))
                   : input.news;
+              if (spec.forget !== undefined) {
+                yield* spec.forget(input.news, previous).pipe(Effect.provide(services));
+              }
               const attrs = yield* alongsideReconcile(
                 { id: input.id, news: stripEffects(input.news) as Props, previous },
                 wrapped.reconcile(withSafeSession({ ...input, news: reconcileNews }) as any),
@@ -611,7 +691,14 @@ export const makeDevWatchProvider = <
         }),
         delete: Effect.fn(function* (input: any) {
           yield* stopWatch(input.id, input.instanceId);
-          yield* withLock(input.id)(wrapped.delete(withSafeSession(input) as any));
+          yield* withLock(input.id)(
+            Effect.gen(function* () {
+              if (spec.forget !== undefined) {
+                yield* spec.forget(input.olds, input.output).pipe(Effect.provide(services));
+              }
+              yield* wrapped.delete(withSafeSession(input) as any);
+            }),
+          );
         }),
       };
       if (typeof (live as any).precreate === "function") {

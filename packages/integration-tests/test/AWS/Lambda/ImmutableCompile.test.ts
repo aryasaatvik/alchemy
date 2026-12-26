@@ -138,7 +138,7 @@ layer(NodeServices.layer)("immutable Lambda compilation", (it) => {
         const providerLayer = makeDevWatchProvider(TestFunction, "unused://provider", {
           liveProvider: () => live,
           watchConfigOf: (news) => news,
-          canResume: () => Effect.succeed(true),
+          resume: ({ output }) => Effect.succeed(output),
           startWatch: () => Effect.die("immutable runs do not watch files"),
         }).pipe(Layer.provide(localServices(true)));
         yield* Effect.gen(function* () {
@@ -168,6 +168,7 @@ layer(NodeServices.layer)("immutable Lambda compilation", (it) => {
     () =>
       Effect.gen(function* () {
         const started = yield* Deferred.make<void>();
+        const applied: (string | undefined)[] = [];
         const live = Provider.effect(
           TestFunction,
           Effect.succeed({
@@ -179,11 +180,20 @@ layer(NodeServices.layer)("immutable Lambda compilation", (it) => {
         const providerLayer = makeDevWatchProvider(TestFunction, "unused://provider", {
           liveProvider: () => live,
           watchConfigOf: (news) => news,
-          startWatch: () => Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never)),
+          startWatch: (ctx) =>
+            Effect.gen(function* () {
+              yield* ctx.afterReconcile(
+                Effect.map(ctx.applied, (digest) => {
+                  applied.push(digest);
+                }),
+              );
+              yield* Deferred.succeed(started, undefined);
+              return yield* Effect.never;
+            }),
         }).pipe(Layer.provide(localServices(undefined)));
         yield* Effect.gen(function* () {
           const provider = yield* TestFunction.Provider;
-          const output = yield* provider.reconcile({
+          const input = {
             id: "handler",
             fqn: "handler",
             instanceId: "one",
@@ -192,9 +202,19 @@ layer(NodeServices.layer)("immutable Lambda compilation", (it) => {
             output: undefined,
             bindings: [],
             session: noopSession,
-          });
+          };
+          const output = yield* provider.reconcile(input);
           yield* Deferred.await(started);
           expect(output.hash).toBe("initial");
+          expect(applied).toEqual([]);
+          // A reconcile that keeps the watcher running tells it so.
+          yield* provider.reconcile({
+            ...input,
+            olds: input.news,
+            output,
+            bindings: [{ sid: "env", data: { env: { KEY: "value" } } as never }],
+          });
+          expect(applied).toEqual([expect.any(String)]);
         }).pipe(Effect.provide(providerLayer));
       }).pipe(Effect.scoped),
     { tags: ["unit", "provider:aws", "provider:aws:lambda", "local"] },

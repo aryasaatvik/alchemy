@@ -152,6 +152,15 @@ export declare namespace BundleWatchEvent {
   interface Success {
     readonly _tag: "Success";
     readonly output: BundleOutput;
+    /** Absent when the output did not come from a watched rolldown build. */
+    readonly build?: Build;
+  }
+  /** The build that produced an output; a newer one may be running by the time it is read. */
+  interface Build {
+    /** Epoch ms, before the build read any file. */
+    readonly startedAt: number;
+    /** Every module the build loaded, whether or not tree-shaking kept it. */
+    readonly modules: ReadonlyArray<string>;
   }
   interface Error {
     readonly _tag: "Error";
@@ -398,6 +407,15 @@ const withRolldownLogs = (
       };
 
 /**
+ * Shared by {@link build} and {@link watch}: a watcher's first build of
+ * unchanged sources must hash as the deployed bundle does, or every dev session
+ * starts by replacing each function's code with an equivalent of itself.
+ */
+const defaultOptimization: rolldown.InputOptions["optimization"] = {
+  inlineConst: { mode: "smart", pass: 3 },
+};
+
+/**
  * Build a bundle using rolldown from the given input options and output options.
  * @param inputOptions - The input options for the bundle.
  * @param outputOptions - The output options for the bundle.
@@ -419,12 +437,7 @@ export const build = (
           const bundle = await rolldown.rolldown({
             ...withAlchemyDefine(withRolldownLogs(inputOptions, context)),
             plugins: [inputOptions.plugins, await builtInPlugins(extra)],
-            optimization: inputOptions.optimization ?? {
-              inlineConst: {
-                mode: "smart",
-                pass: 3,
-              },
-            },
+            optimization: inputOptions.optimization ?? defaultOptimization,
           });
           const result = hasOutputLocation(options)
             ? await bundle.write(options)
@@ -546,9 +559,11 @@ const watchResolved =
       | {
           readonly _tag: "Success";
           readonly output: rolldown.OutputBundle;
+          readonly build: BundleWatchEvent.Build;
         }
     >((queue) => {
       const createWatcher = async (settle: () => void) => {
+        let startedAt = Date.now();
         const rolldown = await loadRolldown();
         const watcher = rolldown.watch({
           ...withAlchemyDefine(inputOptions),
@@ -559,6 +574,9 @@ const watchResolved =
             // The watcher event listener does not receive the bundle output, so we grab it using a plugin.
             {
               name: "alchemy:watch-bundle",
+              buildStart() {
+                startedAt = Date.now();
+              },
               watchChange() {
                 Queue.offerUnsafe(queue, {
                   _tag: "Start",
@@ -568,10 +586,12 @@ const watchResolved =
                 Queue.offerUnsafe(queue, {
                   _tag: "Success",
                   output: bundle,
+                  build: { startedAt, modules: Array.from(this.getModuleIds()) },
                 });
               },
             },
           ],
+          optimization: inputOptions.optimization ?? defaultOptimization,
           watch: {
             // Watching the full module graph of an Effect worker (all of
             // `effect`, `alchemy`, `@distilled.cloud/*`) registers thousands
@@ -636,6 +656,7 @@ const watchResolved =
             Effect.map((output): BundleWatchEvent.Success => ({
               _tag: "Success",
               output,
+              build: event.build,
             })),
             Effect.catch((error) =>
               Effect.succeed<BundleWatchEvent.Error>({
