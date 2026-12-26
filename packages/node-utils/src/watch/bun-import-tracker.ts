@@ -2,7 +2,7 @@ import { realpathSync } from "node:fs";
 import path from "node:path";
 import { DependencyWatcher, type DependencyWatcherOptions } from "./dependency-watcher.ts";
 
-export interface BunImportTrackerOptions extends DependencyWatcherOptions {
+export interface BunImportTrackerOptions extends Omit<DependencyWatcherOptions, "recursiveRoot"> {
   /**
    * Directory whose modules belong to the tracked graph. Files outside it and
    * anything under a `node_modules` directory load untouched.
@@ -36,16 +36,15 @@ const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\
  * supervisor can start a fresh process.
  */
 export class BunImportTracker extends DependencyWatcher {
-  readonly #loaded = new Set<string>();
-
   constructor(options: BunImportTrackerOptions) {
     if (process.versions.bun === undefined) {
       throw new Error("BunImportTracker requires Bun; Node callers should use watchImport.");
     }
-    super(options);
     // Bun reports real paths (`/private/tmp/...` for `/tmp/...` on macOS);
     // match them against the root's real path too.
-    const root = realpathSync.native(path.resolve(options.root)) + path.sep;
+    const realRoot = realpathSync.native(path.resolve(options.root));
+    super({ ...options, recursiveRoot: realRoot });
+    const root = realRoot + path.sep;
     const nodeModules = `node_modules${path.sep}`;
     // `root` already ends in a separator, so the segment right after it has no
     // leading one: a `.*${sep}node_modules${sep}` lookahead alone would miss
@@ -59,8 +58,7 @@ export class BunImportTracker extends DependencyWatcher {
       name: "@alchemy.run/node-utils/watch-import-bun",
       setup: (build) => {
         build.onLoad({ filter }, async (args) => {
-          this.#loaded.add(args.path);
-          this.set(new Set(this.#loaded));
+          this.add(args.path);
           return {
             contents: await Bun.file(args.path).text(),
             loader: loaders[path.extname(args.path)] ?? "js",
