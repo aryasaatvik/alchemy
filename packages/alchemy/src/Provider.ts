@@ -313,6 +313,19 @@ export interface ProviderService<
    */
   stables?: Extract<keyof Res["Attributes"], string>[];
   /**
+   * Local providers only: resources of these providers that depend on each
+   * other update at the same time instead of one after another.
+   *
+   * Each update starts with what its updating upstreams produced the last time.
+   * It finishes after they do, and is reconciled again first if one of them
+   * produced something else, so everything downstream still waits for the whole
+   * chain and sees final values. Set it only when an update with
+   * an upstream's previous attributes is harmless, as it is for a dev server
+   * that reconnects by name or by a proxy address that outlives the process.
+   * Ignored on live providers, where the order of updates is part of a deploy.
+   */
+  updatesTogether?: boolean;
+  /**
    * Read-only plan-time validation on creates, updates and noops. Fresh
    * resources have no physical instance or ResourceContext yet. Providers
    * that need to check fully resolved inputs do so in their lifecycle

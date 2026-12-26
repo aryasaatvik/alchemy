@@ -154,6 +154,8 @@ export interface LocalProviderSpec<
   stables?: (
     ctx: StablesContext<R, Config>,
   ) => Effect.Effect<Extract<keyof R["Attributes"], string>[] | undefined, any, any>;
+  /** See {@link ProviderService.updatesTogether}. */
+  updatesTogether?: boolean;
   precreate?: AnyReqProviderService<R>["precreate"];
   tail?: AnyReqProviderService<R>["tail"];
   logs?: AnyReqProviderService<R>["logs"];
@@ -278,6 +280,7 @@ export const make = <
         start,
         stop,
         stables,
+        updatesTogether,
         precreate,
         tail,
         logs,
@@ -511,6 +514,7 @@ export const make = <
             }),
           );
         }),
+        ...(updatesTogether ? { updatesTogether } : {}),
         ...(precreate ? { precreate } : {}),
         ...(tail ? { tail } : {}),
         ...(logs ? { logs } : {}),

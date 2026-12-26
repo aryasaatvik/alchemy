@@ -1526,6 +1526,10 @@ export const LocalWorkerProvider = () =>
             output?.workerName === config.name ? (["workerName"] as ["workerName"]) : undefined,
           ),
 
+        // Workers reach each other by name through the shared runtime, and by
+        // URLs that belong to proxies which outlive a restart.
+        updatesTogether: true,
+
         precreate: Effect.fn(function* ({ id, fqn, news, bindings }) {
           const name = yield* createWorkerName(id, news.name);
           const durableObjectNamespaces: Record<string, string> = {};

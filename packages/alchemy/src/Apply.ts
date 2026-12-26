@@ -3,6 +3,7 @@ import type { ConfigError } from "effect/Config";
 import * as Data from "effect/Data";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import type { PlatformError } from "effect/PlatformError";
@@ -559,6 +560,14 @@ const executePlan = Effect.fn(function* (
     ),
   );
 
+  // Local updates that need not wait for each other: see
+  // `ProviderService.updatesTogether`. They rendezvous on the upstream's
+  // previous output, as cycle members do, but finish only after it did.
+  const updatesTogether = (fqn: string) => {
+    const node = allNodes[fqn];
+    return node !== undefined && !isActionNode(node) && publishesPreviousOutput(node);
+  };
+
   const waitForDeps = (downstreamFqn: string, fqns: string[]) =>
     Effect.forEach(
       fqns.filter((fqn) => fqn in ready),
@@ -580,7 +589,8 @@ const executePlan = Effect.fn(function* (
         // consumer cannot attach to a Worker's fetch-only precreate stub.
         // So must a member of another cycle: the cycles form a DAG, so
         // waiting across them cannot deadlock.
-        plan.cycles.get(downstreamFqn)?.has(fqn)
+        plan.cycles.get(downstreamFqn)?.has(fqn) ||
+        (updatesTogether(downstreamFqn) && updatesTogether(fqn))
           ? Deferred.await(ready[fqn])
           : Deferred.await(readyStable[fqn]),
       { concurrency: "unbounded" },
@@ -665,6 +675,7 @@ const executePlan = Effect.fn(function* (
             stackName,
             stage,
             (fqns) => waitForDeps(fqn, fqns),
+            waitForStableDeps,
             plan.cycles.get(fqn),
             (fqns) => fqns.every(isSettled),
             getPriorOutputs,
@@ -721,6 +732,13 @@ const executePlan = Effect.fn(function* (
   return getPriorOutputs();
 });
 
+const publishesPreviousOutput = (node: Apply): boolean =>
+  node.action === "update" &&
+  node.mode === "local" &&
+  node.provider.updatesTogether === true &&
+  (node.state.status === "created" || node.state.status === "updated") &&
+  node.state.attr !== undefined;
+
 class DependencyUnavailable extends Data.TaggedError("DependencyUnavailable")<{
   fqn: string;
   failed: boolean;
@@ -757,6 +775,7 @@ const executeNode = (
   stackName: string,
   stage: string,
   waitForDeps: (fqns: string[]) => Effect.Effect<void[], DependencyUnavailable>,
+  waitForStableDeps: (fqns: string[]) => Effect.Effect<void[], DependencyUnavailable>,
   /** The members of this node's cycle, or `undefined` outside any cycle. */
   cyclePeers: ReadonlySet<string> | undefined,
   upstreamsSettled: (fqns: string[]) => boolean,
@@ -1272,8 +1291,9 @@ const executeNode = (
       // important property: a downstream of a non-cycle update never
       // observes the upstream's stale attr, which prevents wasted/
       // destructive intermediate updates (e.g. a Worker deploying with
-      // stale Build assets).
-      if (inCycle) {
+      // stale Build assets). Local providers that opt in with
+      // `updatesTogether` are the exception.
+      if (inCycle || publishesPreviousOutput(node)) {
         yield* storeAndSignal({
           output: node.state.attr,
           props: node.state.props,
@@ -1287,7 +1307,24 @@ const executeNode = (
       yield* report("pending");
       yield* waitForDeps(allUpstreamFqns());
 
-      const news = (yield* Output.evaluate(node.props, outputs)) as Record<string, any>;
+      // An update that starts on its upstreams' previous outputs finishes only
+      // after they do. Cycle peers wait for each other's early output only, and
+      // `converge` settles those.
+      const early = publishesPreviousOutput(node);
+      const upstreamsFinished = waitForStableDeps(
+        allUpstreamFqns().filter((up) => !cyclePeers?.has(up)),
+      );
+      // What those outputs lack may be what this update of the upstream adds.
+      const evaluate = <A, E, R>(input: Effect.Effect<A, E, R>) =>
+        early
+          ? Effect.catchCauseIf(
+              input,
+              (cause) => !Cause.hasInterrupts(cause),
+              () => Effect.andThen(upstreamsFinished, input),
+            )
+          : input;
+
+      let news = (yield* evaluate(Output.evaluate(node.props, outputs))) as Record<string, any>;
       const adopting =
         node.adopting === true ||
         (node.state.status === "updating" && node.state.adopting === true);
@@ -1333,21 +1370,49 @@ const executeNode = (
 
       // Providers receive the resolved binding payload for this exact pass, while
       // `previousProps` tells them what state the live resource is being updated from.
-      const bindingOutputs = excludeDeletedBindings(yield* Output.evaluate(node.bindings, outputs));
+      let bindingOutputs = excludeDeletedBindings(
+        yield* evaluate(Output.evaluate(node.bindings, outputs)),
+      );
 
-      const attr = yield* node.provider
-        .reconcile({
-          id: logicalId,
-          fqn,
-          news,
-          instanceId,
-          bindings: bindingOutputs,
-          session: scopedSession,
-          olds: previousProps,
-          output: node.state.attr,
-          protected: node.resource.RemovalPolicy === "protect",
-        })
-        .pipe(instrumentLifecycle("update", fqn, node.resource.Type, logicalId, instanceId));
+      const update = (olds: Record<string, any> | undefined, output: any) =>
+        node.provider
+          .reconcile({
+            id: logicalId,
+            fqn,
+            news,
+            instanceId,
+            bindings: bindingOutputs,
+            session: scopedSession,
+            olds,
+            output,
+            protected: node.resource.RemovalPolicy === "protect",
+          })
+          .pipe(instrumentLifecycle("update", fqn, node.resource.Type, logicalId, instanceId));
+
+      let attr: any;
+      if (!early) {
+        attr = yield* update(previousProps, node.state.attr);
+      } else {
+        // It is not done, for its dependents or in state, until its upstreams
+        // are: one that failed cancels it, and one that moved is read again. A
+        // failure may only mean that an upstream was not up yet.
+        const first = yield* Effect.exit(update(previousProps, node.state.attr));
+        if (Exit.hasInterrupts(first)) return yield* first;
+        yield* upstreamsFinished;
+        const settled = yield* resolveResourceInputs(node, outputs);
+        if (
+          (Exit.isFailure(first) && !upstreamsSettled(allUpstreamFqns())) ||
+          havePropsChanged(news, settled.props) ||
+          diffBindings(bindingOutputs, settled.bindings).some(({ action }) => action !== "noop")
+        ) {
+          const olds = Exit.isSuccess(first) ? news : previousProps;
+          news = settled.props;
+          bindingOutputs = settled.bindings;
+          attr = yield* update(olds, Exit.isSuccess(first) ? first.value : node.state.attr);
+        } else {
+          attr = yield* first;
+        }
+      }
 
       if (node.state.status === "replaced") {
         yield* commit<ReplacedResourceState>({
